@@ -1,13 +1,17 @@
+# Template config. Real credentials should live in application-local.yaml
+# (git-ignored) or be passed via an external path: java -jar app.jar /path/to/config.yaml
+#
+# For Always On read-only secondary use:
+#   jdbc:sqlserver://<replica-host>:1433;databaseName=<db>;applicationIntent=ReadOnly;encrypt=true;trustServerCertificate=true
 source:
-  # Local SQL Server (no Always On). For real production use applicationIntent=ReadOnly.
-  jdbcUrl: "jdbc:sqlserver://192.168.123.11:1433;databaseName=MsSqlSyncTest;user=sa;password=Test@123456;encrypt=true;trustServerCertificate=true"
-  username: "sa"
-  password: "Test@123456"
-  pollIntervalMs: 1000
+  jdbcUrl: "jdbc:sqlserver://REPLACE-HOST:1433;databaseName=REPLACE-DB;encrypt=true;trustServerCertificate=true"
+  username: "REPLACE-USER"
+  password: "REPLACE-PASSWORD"
+  pollIntervalMs: 2000
   batchSize: 1000
   startLsn: null
   tables:
-    - dbo.SyncOrders
+    - dbo.YourTable
 
 flink:
   checkpointIntervalMs: 10000
