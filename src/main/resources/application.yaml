@@ -1,0 +1,14 @@
+source:
+  # Local SQL Server (no Always On). For real production use applicationIntent=ReadOnly.
+  jdbcUrl: "jdbc:sqlserver://192.168.123.11:1433;databaseName=MsSqlSyncTest;user=sa;password=Test@123456;encrypt=true;trustServerCertificate=true"
+  username: "sa"
+  password: "Test@123456"
+  pollIntervalMs: 1000
+  batchSize: 1000
+  startLsn: null
+  tables:
+    - dbo.SyncOrders
+
+flink:
+  checkpointIntervalMs: 10000
+  parallelism: 1

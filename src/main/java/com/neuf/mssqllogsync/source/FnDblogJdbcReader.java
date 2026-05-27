@@ -1,0 +1,143 @@
+package com.neuf.mssqllogsync.source;
+
+import com.neuf.mssqllogsync.config.SyncConfig;
+import com.neuf.mssqllogsync.meta.SchemaCache;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+
+/**
+ * Polls sys.fn_dblog incrementally, returning raw rows filtered to the table whitelist.
+ *
+ * <p>The query restricts on a list of AllocationUnitIds plus an LSN low bound and
+ * only the four operations of interest, ordered by LSN ascending and capped by
+ * {@code batchSize}.
+ */
+public class FnDblogJdbcReader implements AutoCloseable {
+
+    private static final Logger LOG = LoggerFactory.getLogger(FnDblogJdbcReader.class);
+
+    private final SyncConfig.SourceConfig config;
+    private final SchemaCache cache;
+    private final String querySql;
+
+    private Connection connection;
+    private PreparedStatement statement;
+
+    public FnDblogJdbcReader(SyncConfig.SourceConfig config, SchemaCache cache) {
+        this.config = config;
+        this.cache = cache;
+        this.querySql = buildQuery(cache.allocUnitIds());
+    }
+
+    private static String buildQuery(Collection<Long> allocUnitIds) {
+        StringBuilder in = new StringBuilder();
+        boolean first = true;
+        for (Long id : allocUnitIds) {
+            if (!first) in.append(',');
+            in.append(id);
+            first = false;
+        }
+        return "SELECT TOP (?) " +
+                "  [Current LSN], [Operation], [Context], [AllocUnitId], " +
+                "  [Transaction ID], [Transaction Name], " +
+                "  [RowLog Contents 0], [RowLog Contents 1], " +
+                "  [Offset in Row] " +
+                "FROM sys.fn_dblog(NULL, NULL) " +
+                "WHERE [Current LSN] > ? " +
+                "  AND [Operation] IN ('LOP_INSERT_ROWS','LOP_DELETE_ROWS','LOP_MODIFY_ROW','LOP_MODIFY_COLUMNS') " +
+                "  AND [Context] IN ('LCX_HEAP','LCX_CLUSTERED','LCX_MARK_AS_GHOST') " +
+                "  AND [AllocUnitId] IN (" + in + ") " +
+                "ORDER BY [Current LSN] ASC " +
+                "OPTION (MAXDOP 1)";
+    }
+
+    private void ensureOpen() throws SQLException {
+        if (connection == null || connection.isClosed()) {
+            connection = DriverManager.getConnection(
+                    config.getJdbcUrl(), config.getUsername(), config.getPassword());
+            connection.setReadOnly(true);
+            connection.setAutoCommit(true);
+            statement = connection.prepareStatement(querySql);
+            LOG.info("Opened JDBC connection for fn_dblog polling, alloc_units={}", cache.allocUnitIds());
+        }
+    }
+
+    /**
+     * Returns the latest LSN currently visible on the server. Useful as a starting cursor.
+     */
+    public LsnCursor currentMaxLsn() throws SQLException {
+        ensureOpen();
+        try (PreparedStatement ps = connection.prepareStatement(
+                "SELECT MAX([Current LSN]) FROM sys.fn_dblog(NULL, NULL)")) {
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    String s = rs.getString(1);
+                    if (s != null) return LsnCursor.ofTrusted(s);
+                }
+            }
+        }
+        return LsnCursor.ZERO;
+    }
+
+    public List<LogRow> fetchSince(LsnCursor lastLsn) throws SQLException {
+        ensureOpen();
+        statement.setInt(1, config.getBatchSize());
+        statement.setString(2, lastLsn.value());
+        List<LogRow> rows = new ArrayList<>();
+        try (ResultSet rs = statement.executeQuery()) {
+            while (rs.next()) {
+                LogRow r = new LogRow();
+                r.currentLsn = rs.getString(1);
+                r.operation = rs.getString(2);
+                r.context = rs.getString(3);
+                Object au = rs.getObject(4);
+                r.allocUnitId = (au == null) ? 0L : ((Number) au).longValue();
+                r.transactionId = rs.getString(5);
+                r.transactionName = rs.getString(6);
+                r.rowLogContents0 = rs.getBytes(7);
+                r.rowLogContents1 = rs.getBytes(8);
+                Object off = rs.getObject(9);
+                r.offsetInRow = (off == null) ? -1 : ((Number) off).intValue();
+                r.rowLogLength = (r.rowLogContents0 != null ? r.rowLogContents0.length : 0)
+                        + (r.rowLogContents1 != null ? r.rowLogContents1.length : 0);
+                rows.add(r);
+            }
+        }
+        return rows;
+    }
+
+    @Override
+    public void close() {
+        if (statement != null) {
+            try { statement.close(); } catch (SQLException ignored) {}
+            statement = null;
+        }
+        if (connection != null) {
+            try { connection.close(); } catch (SQLException ignored) {}
+            connection = null;
+        }
+    }
+
+    /** Raw projection of a single fn_dblog row. */
+    public static class LogRow {
+        public String currentLsn;
+        public String operation;
+        public String context;
+        public long allocUnitId;
+        public String transactionId;
+        public String transactionName;
+        public byte[] rowLogContents0;
+        public byte[] rowLogContents1;
+        public int offsetInRow;
+        public int rowLogLength;
+    }
+}

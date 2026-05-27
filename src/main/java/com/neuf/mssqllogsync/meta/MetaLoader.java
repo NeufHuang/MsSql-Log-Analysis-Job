@@ -1,0 +1,297 @@
+package com.neuf.mssqllogsync.meta;
+
+import com.neuf.mssqllogsync.config.SyncConfig;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Loads {@link TableMeta} for the configured whitelist via system catalog views.
+ *
+ * <p>Only the AllocationUnitId for in-row data (au.type = 1) of the heap/clustered
+ * partition (index_id IN (0,1)) is captured. v1 ignores non-aligned partitioned
+ * tables (one allocation unit per table assumed).
+ */
+public final class MetaLoader {
+    private static final Logger LOG = LoggerFactory.getLogger(MetaLoader.class);
+
+    /** sys.columns.system_type_id values whose storage is fixed-length. */
+    private static final java.util.Set<Integer> FIXED_TYPE_IDS = java.util.Set.of(
+            48,   // tinyint
+            52,   // smallint
+            56,   // int
+            127,  // bigint
+            50, 104, // bit (system_type_id is 104; some catalogs report 50)
+            58,   // smalldatetime
+            61,   // datetime
+            40,   // date
+            41,   // time
+            42,   // datetime2
+            43,   // datetimeoffset
+            59,   // real
+            62,   // float
+            60,   // money
+            122,  // smallmoney
+            36,   // uniqueidentifier
+            106,  // decimal
+            108,  // numeric
+            175,  // char
+            239,  // nchar
+            173   // binary
+    );
+
+    private static final java.util.Set<String> SUPPORTED_TYPES = java.util.Set.of(
+            "bit","tinyint","smallint","int","bigint",
+            "smallmoney","money","real","float",
+            "smalldatetime","datetime","date","time","datetime2","datetimeoffset",
+            "uniqueidentifier",
+            "decimal","numeric",
+            "char","nchar","binary",
+            "varchar","nvarchar","varbinary","sysname"
+    );
+
+    private final SyncConfig.SourceConfig config;
+
+    public MetaLoader(SyncConfig.SourceConfig config) {
+        this.config = config;
+    }
+
+    public SchemaCache load() throws SQLException {
+        SchemaCache cache = new SchemaCache();
+        try (Connection conn = DriverManager.getConnection(
+                config.getJdbcUrl(), config.getUsername(), config.getPassword())) {
+            for (String fq : config.getTables()) {
+                String[] parts = fq.split("\\.", 2);
+                if (parts.length != 2) {
+                    LOG.warn("Skip malformed table name (must be schema.table): {}", fq);
+                    continue;
+                }
+                TableMeta meta = loadTable(conn, parts[0], parts[1]);
+                if (meta != null) {
+                    cache.add(meta);
+                    LOG.info("Loaded meta: {} object_id={} alloc_unit_id={} columns={}",
+                            meta.fullName(), meta.getObjectId(), meta.getAllocationUnitId(), meta.getColumnCount());
+                }
+            }
+        }
+        if (cache.size() == 0) {
+            throw new IllegalStateException("No tables resolved from whitelist; check schema.table names and permissions.");
+        }
+        return cache;
+    }
+
+    private TableMeta loadTable(Connection conn, String schema, String table) throws SQLException {
+        String sql =
+                "SELECT TOP (1) o.object_id, p.partition_id, au.allocation_unit_id " +
+                "FROM sys.tables o " +
+                "JOIN sys.schemas s ON o.schema_id = s.schema_id " +
+                "JOIN sys.partitions p ON p.object_id = o.object_id AND p.index_id IN (0,1) " +
+                "JOIN sys.allocation_units au ON au.container_id = p.hobt_id AND au.type = 1 " +
+                "WHERE s.name = ? AND o.name = ? " +
+                "ORDER BY p.partition_number";
+        long objectId, partitionId, allocUnitId;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, schema);
+            ps.setString(2, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    LOG.warn("Table not found or not heap/clustered: {}.{}", schema, table);
+                    return null;
+                }
+                objectId = rs.getLong(1);
+                partitionId = rs.getLong(2);
+                allocUnitId = rs.getLong(3);
+            }
+        }
+        List<ColumnMeta> cols = loadColumns(conn, objectId);
+        if (cols.isEmpty()) {
+            LOG.warn("Table {}.{} has no columns?", schema, table);
+            return null;
+        }
+        return new TableMeta(objectId, partitionId, allocUnitId, schema, table, cols);
+    }
+
+    private List<ColumnMeta> loadColumns(Connection conn, long objectId) throws SQLException {
+        String sql =
+                "SELECT c.column_id, c.name, c.system_type_id, t.name AS type_name, " +
+                "       c.max_length, c.precision, c.scale, c.is_nullable, c.is_computed, " +
+                "       c.is_sparse, c.is_column_set " +
+                "FROM sys.columns c " +
+                "JOIN sys.types t ON c.user_type_id = t.user_type_id " +
+                "WHERE c.object_id = ? " +
+                "ORDER BY c.column_id";
+
+        List<RawCol> raw = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, objectId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    RawCol r = new RawCol();
+                    r.columnId = rs.getInt(1);
+                    r.name = rs.getString(2);
+                    r.systemTypeId = rs.getInt(3);
+                    r.typeName = rs.getString(4).toLowerCase();
+                    r.maxLength = rs.getInt(5);
+                    r.precision = rs.getInt(6);
+                    r.scale = rs.getInt(7);
+                    r.nullable = rs.getBoolean(8);
+                    r.computed = rs.getBoolean(9);
+                    r.sparse = rs.getBoolean(10);
+                    r.columnSet = rs.getBoolean(11);
+                    raw.add(r);
+                }
+            }
+        }
+
+        // 1. Classify supported / unsupported.
+        // 2. Among supported: separate fixed vs variable, by column_id ascending.
+        // 3. Compute fixedOffset (cumulative) and varIndex.
+        Map<Integer, String> unsupportedReasons = new HashMap<>();
+        for (RawCol r : raw) {
+            if (r.computed) { unsupportedReasons.put(r.columnId, "computed"); continue; }
+            if (r.sparse)   { unsupportedReasons.put(r.columnId, "sparse"); continue; }
+            if (r.columnSet){ unsupportedReasons.put(r.columnId, "column_set"); continue; }
+            if (!SUPPORTED_TYPES.contains(r.typeName)) {
+                unsupportedReasons.put(r.columnId, "unsupported_type:" + r.typeName);
+                continue;
+            }
+            if (isVarMaxOrLob(r)) {
+                unsupportedReasons.put(r.columnId, "max_or_lob");
+            }
+        }
+
+        // First pass: order by column_id, classify as fixed/var (only for supported cols).
+        // For unsupported, we still keep a placeholder slot (so null bit position aligns).
+        List<RawCol> fixedOrdered = new ArrayList<>();
+        List<RawCol> varOrdered = new ArrayList<>();
+        for (RawCol r : raw) {
+            if (unsupportedReasons.containsKey(r.columnId)) continue;
+            if (FIXED_TYPE_IDS.contains(r.systemTypeId) && !"varchar".equals(r.typeName)
+                    && !"nvarchar".equals(r.typeName) && !"varbinary".equals(r.typeName) && !"sysname".equals(r.typeName)) {
+                fixedOrdered.add(r);
+            } else {
+                varOrdered.add(r);
+            }
+        }
+        fixedOrdered.sort(Comparator.comparingInt(o -> o.columnId));
+        varOrdered.sort(Comparator.comparingInt(o -> o.columnId));
+
+        // Compute fixed offsets. Bit columns are NOT packed in v1 (limitation: each bit = 1 byte).
+        Map<Integer, Integer> fixedOffsets = new HashMap<>();
+        Map<Integer, Integer> fixedLengths = new HashMap<>();
+        int offset = 0;
+        for (RawCol r : fixedOrdered) {
+            int len = fixedStorageBytes(r);
+            fixedOffsets.put(r.columnId, offset);
+            fixedLengths.put(r.columnId, len);
+            offset += len;
+        }
+
+        Map<Integer, Integer> varIndex = new HashMap<>();
+        for (int i = 0; i < varOrdered.size(); i++) {
+            varIndex.put(varOrdered.get(i).columnId, i);
+        }
+
+        // Build ColumnMeta list ordered by physical layout: fixed first, then var, then unsupported at end.
+        List<ColumnMeta> result = new ArrayList<>(raw.size());
+        for (RawCol r : fixedOrdered) {
+            result.add(new ColumnMeta(
+                    r.columnId, r.name, r.systemTypeId, r.typeName,
+                    r.maxLength, r.precision, r.scale, r.nullable,
+                    true, fixedOffsets.get(r.columnId), fixedLengths.get(r.columnId),
+                    -1, r.columnId - 1,
+                    true, null));
+        }
+        for (RawCol r : varOrdered) {
+            result.add(new ColumnMeta(
+                    r.columnId, r.name, r.systemTypeId, r.typeName,
+                    r.maxLength, r.precision, r.scale, r.nullable,
+                    false, -1, -1,
+                    varIndex.get(r.columnId), r.columnId - 1,
+                    true, null));
+        }
+        for (Map.Entry<Integer, String> e : unsupportedReasons.entrySet()) {
+            RawCol r = raw.stream().filter(x -> x.columnId == e.getKey()).findFirst().orElseThrow();
+            result.add(new ColumnMeta(
+                    r.columnId, r.name, r.systemTypeId, r.typeName,
+                    r.maxLength, r.precision, r.scale, r.nullable,
+                    false, -1, -1,
+                    -1, r.columnId - 1,
+                    false, e.getValue()));
+            LOG.warn("Column {}.{} unsupported in v1: {}", objectId, r.name, e.getValue());
+        }
+        return Collections.unmodifiableList(result);
+    }
+
+    private static boolean isVarMaxOrLob(RawCol r) {
+        if (r.maxLength == -1) return true;
+        return "text".equals(r.typeName) || "ntext".equals(r.typeName) || "image".equals(r.typeName)
+                || "xml".equals(r.typeName) || "geography".equals(r.typeName)
+                || "geometry".equals(r.typeName) || "hierarchyid".equals(r.typeName);
+    }
+
+    /** Storage size in bytes for a fixed-length column. */
+    private static int fixedStorageBytes(RawCol r) {
+        switch (r.typeName) {
+            case "bit": return 1;          // v1 limitation: no packing
+            case "tinyint": return 1;
+            case "smallint": return 2;
+            case "int": return 4;
+            case "bigint": return 8;
+            case "real": return 4;
+            case "float": return r.maxLength; // 4 or 8
+            case "smallmoney": return 4;
+            case "money": return 8;
+            case "smalldatetime": return 4;
+            case "datetime": return 8;
+            case "date": return 3;
+            case "time":
+            case "datetime2":
+            case "datetimeoffset":
+                return r.maxLength; // sys.columns.max_length already encodes scale
+            case "uniqueidentifier": return 16;
+            case "char":
+            case "nchar":
+            case "binary":
+                return r.maxLength;
+            case "decimal":
+            case "numeric":
+                return decimalBytes(r.precision);
+            default:
+                return r.maxLength > 0 ? r.maxLength : 0;
+        }
+    }
+
+    private static int decimalBytes(int precision) {
+        if (precision <= 9)  return 5;
+        if (precision <= 19) return 9;
+        if (precision <= 28) return 13;
+        return 17;
+    }
+
+    /** Raw row from sys.columns join. */
+    private static class RawCol {
+        int columnId;
+        String name;
+        int systemTypeId;
+        String typeName;
+        int maxLength;
+        int precision;
+        int scale;
+        boolean nullable;
+        boolean computed;
+        boolean sparse;
+        boolean columnSet;
+    }
+}

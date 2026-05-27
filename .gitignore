@@ -1,0 +1,44 @@
+# Build output
+target/
+*.class
+*.jar
+*.war
+
+# Maven
+.mvn/
+mvnw
+mvnw.cmd
+dependency-reduced-pom.xml
+
+# IDE
+.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+.settings/
+.project
+.classpath
+.factorypath
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Logs / runtime
+*.log
+logs/
+/tmp/
+flink-job.log
+hs_err_pid*.log
+
+# Local secrets (do NOT commit real credentials)
+src/main/resources/application-local.yaml
+*.local.yaml
+.env
+.env.local
+
+# Qoder / agent metadata
+.qoder/
