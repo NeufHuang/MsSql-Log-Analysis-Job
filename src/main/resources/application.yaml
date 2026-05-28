@@ -18,6 +18,15 @@ source:
       mode: pk-only          # pk-only | full-row
     update:
       mode: changed-only     # changed-only | full-image (full-image: v3 lazy-fetch, not yet implemented)
+  # Per-call retry for transient JDBC failures (connection reset, login timeout, etc.).
+  # Sits BELOW Flink's restart strategy: if all attempts fail the exception bubbles up
+  # and Flink restarts the task per its restartStrategy.
+  retry:
+    maxAttempts: 5
+    initialDelayMs: 1000
+    maxDelayMs: 30000
+    backoffMultiplier: 2.0
+    jitterRatio: 0.2
 
 sink:
   type: console              # console (kafka/jdbc planned)

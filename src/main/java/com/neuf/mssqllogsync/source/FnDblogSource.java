@@ -59,6 +59,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     private transient Counter modifyColumnsCounter;
     private transient Counter undecodableCounter;
     private transient Counter enrichFailCounter;
+    private transient Counter connectionRetriesCounter;
     private transient volatile long lastFetchLatencyMs;
     private transient volatile int lastBatchSize;
 
@@ -109,6 +110,14 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         resolveOutputModes();
         logEnrichPlans();
         registerMetrics();
+        // Wire the retry counter AFTER metrics are registered.
+        java.util.function.IntConsumer onRetry = attempt -> {
+            if (connectionRetriesCounter != null) connectionRetriesCounter.inc();
+        };
+        reader.setRetryCounter(onRetry);
+        if (rowFetcher instanceof JdbcRowFetcher) {
+            ((JdbcRowFetcher) rowFetcher).setRetryCounter(onRetry);
+        }
     }
 
     /** Translate string-mode config into hot-path booleans and warn on unimplemented modes. */
@@ -151,6 +160,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         modifyColumnsCounter  = g.counter("modifyColumnsRaw");
         undecodableCounter    = g.counter("undecodable");
         enrichFailCounter     = g.counter("enrichFail");
+        connectionRetriesCounter = g.counter("connectionRetries");
         g.gauge("lastLsn", (Gauge<String>) () -> lastLsn == null ? "" : lastLsn.value());
         g.gauge("lastFetchLatencyMs", (Gauge<Long>) () -> lastFetchLatencyMs);
         g.gauge("lastBatchSize", (Gauge<Integer>) () -> lastBatchSize);

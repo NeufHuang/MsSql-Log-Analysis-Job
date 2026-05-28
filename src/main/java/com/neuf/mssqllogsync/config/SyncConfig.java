@@ -48,6 +48,8 @@ public class SyncConfig implements Serializable {
         private List<String> tables;
         /** Per-event-type output behaviour. */
         private OutputConfig output = new OutputConfig();
+        /** Connection-level retry policy for transient JDBC failures. */
+        private RetryConfig retry = new RetryConfig();
 
         public String getType() { return type; }
         public void setType(String type) { this.type = type; }
@@ -75,6 +77,39 @@ public class SyncConfig implements Serializable {
 
         public OutputConfig getOutput() { return output; }
         public void setOutput(OutputConfig output) { this.output = output; }
+
+        public RetryConfig getRetry() { return retry; }
+        public void setRetry(RetryConfig retry) { this.retry = retry; }
+    }
+
+    /**
+     * Per-call backoff for transient JDBC failures (network blip, login timeout,
+     * SQL Server failover). Sits BELOW Flink's restart strategy: if all attempts
+     * here fail the exception is rethrown and the Flink task restarts.
+     */
+    public static class RetryConfig implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private int maxAttempts = 5;
+        private long initialDelayMs = 1_000L;
+        private long maxDelayMs = 30_000L;
+        private double backoffMultiplier = 2.0;
+        /** ±jitter as a fraction of the computed delay (0.0–1.0). */
+        private double jitterRatio = 0.2;
+
+        public int getMaxAttempts() { return maxAttempts; }
+        public void setMaxAttempts(int maxAttempts) { this.maxAttempts = maxAttempts; }
+
+        public long getInitialDelayMs() { return initialDelayMs; }
+        public void setInitialDelayMs(long initialDelayMs) { this.initialDelayMs = initialDelayMs; }
+
+        public long getMaxDelayMs() { return maxDelayMs; }
+        public void setMaxDelayMs(long maxDelayMs) { this.maxDelayMs = maxDelayMs; }
+
+        public double getBackoffMultiplier() { return backoffMultiplier; }
+        public void setBackoffMultiplier(double backoffMultiplier) { this.backoffMultiplier = backoffMultiplier; }
+
+        public double getJitterRatio() { return jitterRatio; }
+        public void setJitterRatio(double jitterRatio) { this.jitterRatio = jitterRatio; }
     }
 
     public static class OutputConfig implements Serializable {

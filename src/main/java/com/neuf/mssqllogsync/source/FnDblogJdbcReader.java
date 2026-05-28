@@ -28,6 +28,9 @@ public class FnDblogJdbcReader implements AutoCloseable {
     private final SyncConfig.SourceConfig config;
     private final SchemaCache cache;
     private final String querySql;
+    private final BackoffPolicy backoff;
+    /** Optional retry counter, set by {@link #setRetryCounter}. */
+    private java.util.function.IntConsumer retryCounter;
 
     private Connection connection;
     private PreparedStatement statement;
@@ -36,6 +39,15 @@ public class FnDblogJdbcReader implements AutoCloseable {
         this.config = config;
         this.cache = cache;
         this.querySql = buildQuery(cache.allocUnitIds());
+        SyncConfig.RetryConfig rc = config.getRetry();
+        this.backoff = new BackoffPolicy(
+                rc.getMaxAttempts(), rc.getInitialDelayMs(), rc.getMaxDelayMs(),
+                rc.getBackoffMultiplier(), rc.getJitterRatio());
+    }
+
+    /** Allow the source to wire up a metric counter that ticks on every retry attempt. */
+    public void setRetryCounter(java.util.function.IntConsumer retryCounter) {
+        this.retryCounter = retryCounter;
     }
 
     private static String buildQuery(Collection<Long> allocUnitIds) {
@@ -77,21 +89,33 @@ public class FnDblogJdbcReader implements AutoCloseable {
     /**
      * Returns the latest LSN currently visible on the server. Useful as a starting cursor.
      */
-    public LsnCursor currentMaxLsn() throws SQLException {
-        ensureOpen();
-        try (PreparedStatement ps = connection.prepareStatement(
-                "SELECT MAX([Current LSN]) FROM sys.fn_dblog(NULL, NULL)")) {
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    String s = rs.getString(1);
-                    if (s != null) return LsnCursor.ofTrusted(s);
-                }
-            }
-        }
-        return LsnCursor.ZERO;
+    public LsnCursor currentMaxLsn() throws Exception {
+        return backoff.execute("fn_dblog currentMaxLsn",
+                () -> {
+                    ensureOpen();
+                    try (PreparedStatement ps = connection.prepareStatement(
+                            "SELECT MAX([Current LSN]) FROM sys.fn_dblog(NULL, NULL)")) {
+                        try (ResultSet rs = ps.executeQuery()) {
+                            if (rs.next()) {
+                                String s = rs.getString(1);
+                                if (s != null) return LsnCursor.ofTrusted(s);
+                            }
+                        }
+                    }
+                    return LsnCursor.ZERO;
+                },
+                this::resetConnection,
+                retryCounter);
     }
 
-    public List<LogRow> fetchSince(LsnCursor lastLsn) throws SQLException {
+    public List<LogRow> fetchSince(LsnCursor lastLsn) throws Exception {
+        return backoff.execute("fn_dblog fetchSince",
+                () -> doFetchSince(lastLsn),
+                this::resetConnection,
+                retryCounter);
+    }
+
+    private List<LogRow> doFetchSince(LsnCursor lastLsn) throws SQLException {
         ensureOpen();
         statement.setInt(1, config.getBatchSize());
         statement.setString(2, lastLsn.value());
@@ -124,6 +148,19 @@ public class FnDblogJdbcReader implements AutoCloseable {
             }
         }
         return rows;
+    }
+
+    /** Drop the cached connection/statement so the next call rebuilds them fresh. */
+    private void resetConnection() {
+        if (statement != null) {
+            try { statement.close(); } catch (SQLException ignored) {}
+            statement = null;
+        }
+        if (connection != null) {
+            try { connection.close(); } catch (SQLException ignored) {}
+            connection = null;
+        }
+        LOG.info("Reader connection state reset; will reopen on next attempt");
     }
 
     @Override

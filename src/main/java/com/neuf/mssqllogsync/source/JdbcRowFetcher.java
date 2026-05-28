@@ -35,17 +35,34 @@ public class JdbcRowFetcher implements RowFetcher {
     private static final Logger LOG = LoggerFactory.getLogger(JdbcRowFetcher.class);
 
     private final SyncConfig.SourceConfig config;
+    private final BackoffPolicy backoff;
+    private java.util.function.IntConsumer retryCounter;
     private Connection connection;
     private final Map<String, PreparedStatement> statementCache = new HashMap<>();
 
     public JdbcRowFetcher(SyncConfig.SourceConfig config) {
         this.config = config;
+        SyncConfig.RetryConfig rc = config.getRetry();
+        this.backoff = new BackoffPolicy(
+                rc.getMaxAttempts(), rc.getInitialDelayMs(), rc.getMaxDelayMs(),
+                rc.getBackoffMultiplier(), rc.getJitterRatio());
+    }
+
+    /** Allow the source to wire up a metric counter that ticks on every retry attempt. */
+    public void setRetryCounter(java.util.function.IntConsumer retryCounter) {
+        this.retryCounter = retryCounter;
     }
 
     @Override
     public Map<String, Object> fetchRow(TableMeta meta, Object[] pkValues) throws Exception {
         if (pkValues == null || pkValues.length == 0) return null;
+        return backoff.execute("rowFetch " + meta.fullName(),
+                () -> doFetchRow(meta, pkValues),
+                this::resetConnection,
+                retryCounter);
+    }
 
+    private Map<String, Object> doFetchRow(TableMeta meta, Object[] pkValues) throws SQLException {
         ensureConnection();
         PreparedStatement ps = getOrCreateStatement(meta);
         bindPkParams(ps, meta, pkValues);
@@ -62,6 +79,19 @@ public class JdbcRowFetcher implements RowFetcher {
             }
             return row;
         }
+    }
+
+    /** Drop the cached connection and prepared statements so the next call rebuilds them. */
+    private void resetConnection() {
+        for (PreparedStatement ps : statementCache.values()) {
+            try { ps.close(); } catch (SQLException ignored) {}
+        }
+        statementCache.clear();
+        if (connection != null) {
+            try { connection.close(); } catch (SQLException ignored) {}
+            connection = null;
+        }
+        LOG.info("RowFetcher connection state reset; will reopen on next attempt");
     }
 
     @Override
