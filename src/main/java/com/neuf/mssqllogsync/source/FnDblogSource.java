@@ -41,6 +41,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     private transient volatile boolean running;
     private transient SchemaCache schemaCache;
     private transient FnDblogJdbcReader reader;
+    private transient RowFetcher rowFetcher;
     private transient LsnCursor lastLsn;
 
     private transient ListState<String> lsnState;
@@ -54,8 +55,10 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     private transient Counter deleteCounter;
     private transient Counter updateDecodedCounter;
     private transient Counter updateRawCounter;
+    private transient Counter updateEnrichedCounter;
     private transient Counter modifyColumnsCounter;
     private transient Counter undecodableCounter;
+    private transient Counter enrichFailCounter;
     private transient volatile long lastFetchLatencyMs;
     private transient volatile int lastBatchSize;
 
@@ -92,6 +95,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         running = true;
         schemaCache = new MetaLoader(config.getSource()).load();
         reader = new FnDblogJdbcReader(config.getSource(), schemaCache);
+        rowFetcher = new JdbcRowFetcher(config.getSource());
         if (lastLsn == null) {
             String configured = config.getSource().getStartLsn();
             if (configured != null && !configured.isBlank()) {
@@ -117,14 +121,12 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         }
         String updateMode = config.getSource().getOutput().getUpdate().getMode();
         updateFullImageRequested = "full-image".equalsIgnoreCase(updateMode);
-        if (updateFullImageRequested) {
-            LOG.warn("source.output.update.mode='full-image' is not yet implemented (v3 lazy-fetch);"
-                    + " falling back to 'changed-only' for now.");
-        } else if (!"changed-only".equalsIgnoreCase(updateMode)) {
+        if (!updateFullImageRequested && !"changed-only".equalsIgnoreCase(updateMode)) {
             LOG.warn("Unknown source.output.update.mode='{}'; falling back to changed-only", updateMode);
         }
-        LOG.info("Output modes resolved: delete={} update=changed-only (full-image requested={})",
-                deletePkOnly ? "pk-only" : "full-row", updateFullImageRequested);
+        LOG.info("Output modes resolved: delete={} update={}",
+                deletePkOnly ? "pk-only" : "full-row",
+                updateFullImageRequested ? "full-image" : "changed-only");
     }
 
     /** One-line per-table summary so operators can see what enrich would be needed. */
@@ -145,8 +147,10 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         deleteCounter         = g.counter("deleteRows");
         updateDecodedCounter  = g.counter("updateRowsDecoded");
         updateRawCounter      = g.counter("updateRowsRaw");
+        updateEnrichedCounter = g.counter("updateRowsEnriched");
         modifyColumnsCounter  = g.counter("modifyColumnsRaw");
         undecodableCounter    = g.counter("undecodable");
+        enrichFailCounter     = g.counter("enrichFail");
         g.gauge("lastLsn", (Gauge<String>) () -> lastLsn == null ? "" : lastLsn.value());
         g.gauge("lastFetchLatencyMs", (Gauge<Long>) () -> lastFetchLatencyMs);
         g.gauge("lastBatchSize", (Gauge<Integer>) () -> lastBatchSize);
@@ -207,14 +211,20 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 if (deleteCounter != null) deleteCounter.inc();
                 break;
             case "LOP_MODIFY_ROW":
-                if (event.getChangedColumns() != null && !event.getChangedColumns().isEmpty()) {
+                if (event.getAfter() != null) {
+                    // enriched full-image (counted separately)
+                } else if (event.getChangedColumns() != null && !event.getChangedColumns().isEmpty()) {
                     if (updateDecodedCounter != null) updateDecodedCounter.inc();
                 } else {
                     if (updateRawCounter != null) updateRawCounter.inc();
                 }
                 break;
             case "LOP_MODIFY_COLUMNS":
-                if (modifyColumnsCounter != null) modifyColumnsCounter.inc();
+                if (event.getAfter() != null) {
+                    // enriched
+                } else {
+                    if (modifyColumnsCounter != null) modifyColumnsCounter.inc();
+                }
                 break;
             default:
                 break;
@@ -238,38 +248,108 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                         row.currentLsn, row.transactionId, before);
             }
             case "LOP_MODIFY_ROW": {
-                ModifyRowDecoder.Result r = ModifyRowDecoder.analyze(
-                        meta, row.offsetInRow, row.rowLogContents0, row.rowLogContents1);
-                Map<String, Object> raw = buildUpdateRaw(row);
-                // Expose every partial column the slice touched (multiple are possible when
-                // the slice spans more than one column).
-                if (r.partials != null && !r.partials.isEmpty()) {
-                    List<Map<String, Object>> arr = new ArrayList<>(r.partials.size());
-                    for (ModifyRowDecoder.PartialColumn p : r.partials) {
-                        Map<String, Object> m = new LinkedHashMap<>();
-                        m.put("column", p.column);
-                        m.put("offsetInColumn", p.offsetInColumn);
-                        m.put("length", p.length);
-                        arr.add(m);
-                    }
-                    raw.put("partialColumns", arr);
-                }
-                if (r.decoded != null && !r.decoded.isEmpty()) {
-                    return ChangeEvent.updateColumns(meta.getSchemaName(), meta.getTableName(),
-                            row.currentLsn, row.transactionId, r.decoded, raw);
-                }
-                return ChangeEvent.updateRaw(meta.getSchemaName(), meta.getTableName(),
-                        row.currentLsn, row.transactionId, raw);
+                return handleModifyRow(meta, row);
             }
             case "LOP_MODIFY_COLUMNS": {
-                // v2 leaves multi-column modifications as raw payload; planned for v3.
-                Map<String, Object> raw = buildUpdateRaw(row);
-                return ChangeEvent.updateRaw(meta.getSchemaName(), meta.getTableName(),
-                        row.currentLsn, row.transactionId, raw);
+                return handleModifyColumns(meta, row);
             }
             default:
                 return null;
         }
+    }
+
+    private ChangeEvent handleModifyRow(TableMeta meta, FnDblogJdbcReader.LogRow row) {
+        ModifyRowDecoder.Result r = ModifyRowDecoder.analyze(
+                meta, row.offsetInRow, row.rowLogContents0, row.rowLogContents1);
+        Map<String, Object> raw = buildUpdateRaw(row);
+
+        // Expose partial column info for debugging
+        if (r.partials != null && !r.partials.isEmpty()) {
+            List<Map<String, Object>> arr = new ArrayList<>(r.partials.size());
+            for (ModifyRowDecoder.PartialColumn p : r.partials) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("column", p.column);
+                m.put("offsetInColumn", p.offsetInColumn);
+                m.put("length", p.length);
+                arr.add(m);
+            }
+            raw.put("partialColumns", arr);
+        }
+
+        // v3 full-image enrichment: fetch current row from DB when configured
+        if (updateFullImageRequested && meta.hasPrimaryKey()) {
+            Map<String, Object> afterImage = enrichAfterImage(meta, row.rowLogContents2);
+            if (afterImage != null) {
+                // Build before from after + decoded column old values
+                Map<String, Object> beforeImage = buildBeforeImage(afterImage, r.decoded);
+                if (updateEnrichedCounter != null) updateEnrichedCounter.inc();
+                return ChangeEvent.updateFull(meta.getSchemaName(), meta.getTableName(),
+                        row.currentLsn, row.transactionId, beforeImage, afterImage);
+            }
+            // Enrichment failed — fall through to partial output
+            if (enrichFailCounter != null) enrichFailCounter.inc();
+        }
+
+        // Fallback: column-level or raw output
+        if (r.decoded != null && !r.decoded.isEmpty()) {
+            return ChangeEvent.updateColumns(meta.getSchemaName(), meta.getTableName(),
+                    row.currentLsn, row.transactionId, r.decoded, raw);
+        }
+        return ChangeEvent.updateRaw(meta.getSchemaName(), meta.getTableName(),
+                row.currentLsn, row.transactionId, raw);
+    }
+
+    private ChangeEvent handleModifyColumns(TableMeta meta, FnDblogJdbcReader.LogRow row) {
+        Map<String, Object> raw = buildUpdateRaw(row);
+
+        // v3 full-image enrichment for LOP_MODIFY_COLUMNS
+        if (updateFullImageRequested && meta.hasPrimaryKey()) {
+            Map<String, Object> afterImage = enrichAfterImage(meta, row.rowLogContents2);
+            if (afterImage != null) {
+                if (updateEnrichedCounter != null) updateEnrichedCounter.inc();
+                // LOP_MODIFY_COLUMNS doesn't give us decoded old values,
+                // so before=null signals "unknown before" to downstream
+                return ChangeEvent.updateFull(meta.getSchemaName(), meta.getTableName(),
+                        row.currentLsn, row.transactionId, null, afterImage);
+            }
+            if (enrichFailCounter != null) enrichFailCounter.inc();
+        }
+
+        return ChangeEvent.updateRaw(meta.getSchemaName(), meta.getTableName(),
+                row.currentLsn, row.transactionId, raw);
+    }
+
+    /**
+     * Extracts PK from Contents 2 and fetches the current row from the source table.
+     */
+    private Map<String, Object> enrichAfterImage(TableMeta meta, byte[] contents2) {
+        Object[] pkValues = PkExtractor.extract(meta, contents2);
+        if (pkValues == null) {
+            LOG.debug("Cannot extract PK from Contents2 for table={}", meta.fullName());
+            return null;
+        }
+        try {
+            return rowFetcher.fetchRow(meta, pkValues);
+        } catch (Exception ex) {
+            LOG.warn("RowFetcher failed for table={} pk={}: {}", meta.fullName(), pkValues[0], ex.toString());
+            return null;
+        }
+    }
+
+    /**
+     * Builds a before-image by taking the current after-image and overlaying old values
+     * from the decoded column changes.
+     */
+    private static Map<String, Object> buildBeforeImage(
+            Map<String, Object> afterImage, Map<String, ChangeEvent.ColumnChange> decoded) {
+        if (afterImage == null) return null;
+        Map<String, Object> before = new LinkedHashMap<>(afterImage);
+        if (decoded != null) {
+            for (Map.Entry<String, ChangeEvent.ColumnChange> e : decoded.entrySet()) {
+                before.put(e.getKey(), e.getValue().getBefore());
+            }
+        }
+        return before;
     }
 
     private static Map<String, Object> buildUpdateRaw(FnDblogJdbcReader.LogRow row) {
@@ -306,6 +386,10 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
 
     @Override
     public void close() throws Exception {
+        if (rowFetcher != null) {
+            rowFetcher.close();
+            rowFetcher = null;
+        }
         if (reader != null) {
             reader.close();
             reader = null;

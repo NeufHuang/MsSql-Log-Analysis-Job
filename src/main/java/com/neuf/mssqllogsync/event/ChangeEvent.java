@@ -81,6 +81,27 @@ public class ChangeEvent implements Serializable {
         return e;
     }
 
+    /**
+     * Build a full-image UPDATE event with complete before and after row images.
+     * This is the v3 enriched output mode using lazy-fetch.
+     *
+     * @param before complete row before the change (may be null if old values unavailable)
+     * @param after  complete current row image from source DB
+     */
+    public static ChangeEvent updateFull(String schema, String table, String lsn, String tranId,
+                                         Map<String, Object> before, Map<String, Object> after) {
+        ChangeEvent e = new ChangeEvent();
+        e.op = OpType.UPDATE;
+        e.schema = schema;
+        e.table = table;
+        e.lsn = lsn;
+        e.tranId = tranId;
+        e.ts = System.currentTimeMillis();
+        e.before = before;
+        e.after = after;
+        return e;
+    }
+
     /** Helper to build an ordered field map. */
     public static Map<String, Object> newRow() {
         return new LinkedHashMap<>();
