@@ -1,6 +1,6 @@
-# MsSql-Log-Analysis-Job (v1)
+# MsSql-Log-Analysis-Job (v2)
 
-基于 **Flink 1.18 + Java 11**，从 **SQL Server 2019/2022 Always On 只读副本**通过 `sys.fn_dblog()` 增量拉取事务日志，解码出 INSERT/UPDATE/DELETE 变更事件。v1 阶段把事件以 JSON 形式打印到控制台，用于验证解析正确性。
+基于 **Flink 1.18 + Java 11**，从 **SQL Server 2019/2022 Always On 只读副本**通过 `sys.fn_dblog()` 增量拉取事务日志，解码出 INSERT/UPDATE/DELETE 变更事件。v2 阶段将事件以 JSON 形式打印到控制台，用于验证解析正确性。
 
 > 适用场景：源端无法启用 SQL Server CDC（如不愿改主库配置、不愿装 Capture/Cleanup 作业），又能容忍轻微延迟的准实时同步。
 
@@ -15,7 +15,7 @@ mssql-log-analysis-job/
     │   ├── config/{SyncConfig,ConfigLoader}.java
     │   ├── meta/{ColumnMeta,TableMeta,SchemaCache,MetaLoader}.java
     │   ├── source/{LsnCursor,FnDblogJdbcReader,FnDblogSource}.java
-    │   ├── decode/{HexUtil,TypeCodec,RowDecoder}.java
+    │   ├── decode/{HexUtil,TypeCodec,RowDecoder,ModifyRowDecoder}.java
     │   ├── event/{OpType,ChangeEvent}.java
     │   └── sink/ConsolePrintSink.java
     └── resources/{application.yaml,log4j2.xml}
@@ -106,33 +106,70 @@ GO
 {
   "op": "UPDATE",
   "schema": "dbo",
-  "table": "Orders",
-  "lsn": "00000026:00000421:0001",
+  "table": "SyncOrders",
+  "lsn": "00000028:000001f1:0002",
+  "changedColumns": {
+    "IsActive": { "before": true, "after": false }
+  },
   "raw": {
     "operation": "LOP_MODIFY_ROW",
-    "context": "LCX_CLUSTERED",
-    "allocUnitId": 72057594046578688,
-    "offsetInRow": 12,
-    "rowLogLength": 4,
-    "oldHex": "0A000000",
-    "newHex": "14000000"
+    "offsetInRow": 24,
+    "oldHex": "C1",
+    "newHex": "C0"
   }
 }
 ```
 
-## v1 范围与已知限制
+对 SQL Server WAL 只记录“变化字节段”的场景（如 `decimal(10,4)` 只改中间 3 个字节），v2 会在 `raw` 中给出列属性提示：
+
+```json
+{
+  "op": "UPDATE",
+  "raw": {
+    "operation": "LOP_MODIFY_ROW",
+    "offsetInRow": 9,
+    "oldHex": "08E201",
+    "newHex": "EC7908",
+    "partialColumn": "Amount",
+    "partialOffsetInColumn": 1,
+    "partialLength": 3
+  }
+}
+```
+
+## v2 范围与已知限制
 
 - **支持的表**：堆 / 聚集索引，**未启用行或页压缩**，无 LOB / sparse / computed / column set / columnstore。
 - **支持的类型**：`bit / tinyint / smallint / int / bigint / decimal / numeric / money / smallmoney / float / real / smalldatetime / datetime / date / time / datetime2 / datetimeoffset / uniqueidentifier / char / nchar / varchar / nvarchar / binary / varbinary（非 max）`。
-- **bit 列限制**：v1 未实现 bit 打包，一张表存在多个 `bit` 列会导致后续列偏移错误；多个 bit 列的表请重写为单 bit + tinyint，或等 v2。
-- **char/varchar 字符集**：v1 用 ISO-8859-1 作为非 Unicode 字符串的兜底；对非 Latin1 数据请改 `nchar/nvarchar`。
-- **UPDATE 不解码整行**：`LOP_MODIFY_ROW / LOP_MODIFY_COLUMNS` 仅透传原始 hex（连同 `offsetInRow`、`rowLogLength`），由下游或 v2 处理。
+- **bit 列限制**：未实现 bit 打包，一张表存在多个 `bit` 列会导致后续列偏移错误；多个 bit 列的表请重写为单 bit + tinyint，或等 v3。
+- **char/varchar 字符集**：用 ISO-8859-1 作为非 Unicode 字符串的兜底；对非 Latin1 数据请改 `nchar/nvarchar`。
+- **UPDATE 解码能力**：
+    - ✅ `LOP_MODIFY_ROW` + 修改片段完整覆盖单个定长列 → `changedColumns` 输出真实 before/after（适用于 `bit / tinyint / smallint / int / bigint / smalldatetime / date` 等“小列”，以及被整列重写的 `decimal/datetime/datetime2` 等）。
+    - ✅ `LOP_MODIFY_ROW` + 部分字节修改 → `raw.partialColumn` 提示被改列名及偏移长度（未能还原整列值，需 v3 行快照缓存。常见于 `UPDATE 某列 SET decimal/datetime` 单列场景）。
+    - ⚠️ `LOP_MODIFY_COLUMNS`（多列 / 含变长列的 UPDATE）→ 仍透传原始 hex，不解码。该日志记录格式为压缩的“列 ID + 长度描述”，无公开文档，留给 v3 深入。
 - **不处理 DDL**：表结构变更后必须重启作业重新加载 `SchemaCache`。
-- **复杂列偏移**：行包含 row-overflow / sparse / 复杂列时，对应变长列高位 bit 会被置位，v1 通过掩码忽略并按字面长度切片，可能出现 `<decode-error>` 标记，不会让作业失败。
+- **复杂列偏移**：行包含 row-overflow / sparse / 复杂列时，对应变长列高位 bit 会被置位，通过掩码忽略并按字面长度切片，可能出现 `<decode-error>` 标记，不会让作业失败。
 
-## v2 规划
+## Flink Metrics
 
-- UPDATE 整行还原（before image 缓存 / 基于主键的备库回查）。
+在 `mssql.fnDblog` 下暴露以下指标，可通过 Flink Web UI / Prometheus reporter / JMX 采集：
+
+| 名称 | 类型 | 说明 |
+|---|---|---|
+| `insertRows` | Counter | 解码成功的 INSERT 行数 |
+| `deleteRows` | Counter | 解码成功的 DELETE 行数 |
+| `updateRowsDecoded` | Counter | LOP_MODIFY_ROW 中列级完整解码成功计数 |
+| `updateRowsRaw` | Counter | LOP_MODIFY_ROW 裁决为 partial/raw 计数 |
+| `modifyColumnsRaw` | Counter | LOP_MODIFY_COLUMNS（透传）计数 |
+| `undecodable` | Counter | 未能转换为 ChangeEvent 的原日志行数 |
+| `lastLsn` | Gauge\<String\> | 最近推进的 LSN 游标 |
+| `lastFetchLatencyMs` | Gauge\<Long\> | 最近一次 fn_dblog 查询耗时 (ms) |
+| `lastBatchSize` | Gauge\<Integer\> | 最近一次一批拉取的行数 |
+
+## v3 规划
+
+- UPDATE 整行还原（行快照缓存 → 应用 partial patch）。
+- `LOP_MODIFY_COLUMNS` 压缩格式全字节解码。
 - 行/页压缩（CD record）解码。
 - LOB / `*(max)` / sparse / computed 列。
 - DDL 检测与 schema 缓存热更新。

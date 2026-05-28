@@ -19,6 +19,8 @@ public class ChangeEvent implements Serializable {
     private long ts;
     private Map<String, Object> before;
     private Map<String, Object> after;
+    /** For UPDATE only: subset of columns that actually changed, with old/new values. */
+    private Map<String, ColumnChange> changedColumns;
     private Map<String, Object> raw;
 
     public ChangeEvent() {}
@@ -59,6 +61,26 @@ public class ChangeEvent implements Serializable {
         return e;
     }
 
+    /**
+     * Build a column-level UPDATE event. {@code changed} is the subset of columns whose
+     * old/new values were successfully decoded. {@code raw} is preserved so that downstream
+     * still sees the original log payload (offset/hex) for debugging.
+     */
+    public static ChangeEvent updateColumns(String schema, String table, String lsn, String tranId,
+                                            Map<String, ColumnChange> changed,
+                                            Map<String, Object> raw) {
+        ChangeEvent e = new ChangeEvent();
+        e.op = OpType.UPDATE;
+        e.schema = schema;
+        e.table = table;
+        e.lsn = lsn;
+        e.tranId = tranId;
+        e.ts = System.currentTimeMillis();
+        e.changedColumns = changed;
+        e.raw = raw;
+        return e;
+    }
+
     /** Helper to build an ordered field map. */
     public static Map<String, Object> newRow() {
         return new LinkedHashMap<>();
@@ -82,4 +104,23 @@ public class ChangeEvent implements Serializable {
     public void setAfter(Map<String, Object> after) { this.after = after; }
     public Map<String, Object> getRaw() { return raw; }
     public void setRaw(Map<String, Object> raw) { this.raw = raw; }
+    public Map<String, ColumnChange> getChangedColumns() { return changedColumns; }
+    public void setChangedColumns(Map<String, ColumnChange> changedColumns) { this.changedColumns = changedColumns; }
+
+    /** Old/new pair for a single changed column. */
+    public static class ColumnChange implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private Object before;
+        private Object after;
+
+        public ColumnChange() {}
+        public ColumnChange(Object before, Object after) {
+            this.before = before;
+            this.after = after;
+        }
+        public Object getBefore() { return before; }
+        public void setBefore(Object before) { this.before = before; }
+        public Object getAfter() { return after; }
+        public void setAfter(Object after) { this.after = after; }
+    }
 }

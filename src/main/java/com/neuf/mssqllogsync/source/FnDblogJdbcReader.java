@@ -50,6 +50,7 @@ public class FnDblogJdbcReader implements AutoCloseable {
                 "  [Current LSN], [Operation], [Context], [AllocUnitId], " +
                 "  [Transaction ID], [Transaction Name], " +
                 "  [RowLog Contents 0], [RowLog Contents 1], " +
+                "  [RowLog Contents 2], [RowLog Contents 3], " +
                 "  [Offset in Row] " +
                 "FROM sys.fn_dblog(NULL, NULL) " +
                 "WHERE [Current LSN] > ? " +
@@ -105,7 +106,9 @@ public class FnDblogJdbcReader implements AutoCloseable {
                 r.transactionName = rs.getString(6);
                 r.rowLogContents0 = rs.getBytes(7);
                 r.rowLogContents1 = rs.getBytes(8);
-                Object off = rs.getObject(9);
+                r.rowLogContents2 = rs.getBytes(9);
+                r.rowLogContents3 = rs.getBytes(10);
+                Object off = rs.getObject(11);
                 r.offsetInRow = (off == null) ? -1 : ((Number) off).intValue();
                 r.rowLogLength = (r.rowLogContents0 != null ? r.rowLogContents0.length : 0)
                         + (r.rowLogContents1 != null ? r.rowLogContents1.length : 0);
@@ -135,8 +138,14 @@ public class FnDblogJdbcReader implements AutoCloseable {
         public long allocUnitId;
         public String transactionId;
         public String transactionName;
+        /** Old image bytes for INSERT/DELETE; old fragment for UPDATE. */
         public byte[] rowLogContents0;
+        /** New image bytes for UPDATE; null otherwise. */
         public byte[] rowLogContents1;
+        /** Modified-column metadata for LOP_MODIFY_COLUMNS (column id list). */
+        public byte[] rowLogContents2;
+        /** Modified-column lengths for LOP_MODIFY_COLUMNS. */
+        public byte[] rowLogContents3;
         public int offsetInRow;
         public int rowLogLength;
     }

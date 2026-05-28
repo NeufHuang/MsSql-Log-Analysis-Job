@@ -2,6 +2,7 @@ package com.neuf.mssqllogsync.source;
 
 import com.neuf.mssqllogsync.config.SyncConfig;
 import com.neuf.mssqllogsync.decode.HexUtil;
+import com.neuf.mssqllogsync.decode.ModifyRowDecoder;
 import com.neuf.mssqllogsync.decode.RowDecoder;
 import com.neuf.mssqllogsync.event.ChangeEvent;
 import com.neuf.mssqllogsync.meta.MetaLoader;
@@ -10,6 +11,9 @@ import com.neuf.mssqllogsync.meta.TableMeta;
 import org.apache.flink.api.common.state.ListState;
 import org.apache.flink.api.common.state.ListStateDescriptor;
 import org.apache.flink.api.common.typeinfo.BasicTypeInfo;
+import org.apache.flink.metrics.Counter;
+import org.apache.flink.metrics.Gauge;
+import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.runtime.state.FunctionInitializationContext;
 import org.apache.flink.runtime.state.FunctionSnapshotContext;
 import org.apache.flink.streaming.api.checkpoint.CheckpointedFunction;
@@ -39,6 +43,16 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     private transient LsnCursor lastLsn;
 
     private transient ListState<String> lsnState;
+
+    // ---- Flink Metrics (initialised in open) ----
+    private transient Counter insertCounter;
+    private transient Counter deleteCounter;
+    private transient Counter updateDecodedCounter;
+    private transient Counter updateRawCounter;
+    private transient Counter modifyColumnsCounter;
+    private transient Counter undecodableCounter;
+    private transient volatile long lastFetchLatencyMs;
+    private transient volatile int lastBatchSize;
 
     public FnDblogSource(SyncConfig config) {
         this.config = config;
@@ -83,6 +97,20 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 LOG.info("Starting from current max LSN={}", lastLsn);
             }
         }
+        registerMetrics();
+    }
+
+    private void registerMetrics() {
+        MetricGroup g = getRuntimeContext().getMetricGroup().addGroup("mssql").addGroup("fnDblog");
+        insertCounter         = g.counter("insertRows");
+        deleteCounter         = g.counter("deleteRows");
+        updateDecodedCounter  = g.counter("updateRowsDecoded");
+        updateRawCounter      = g.counter("updateRowsRaw");
+        modifyColumnsCounter  = g.counter("modifyColumnsRaw");
+        undecodableCounter    = g.counter("undecodable");
+        g.gauge("lastLsn", (Gauge<String>) () -> lastLsn == null ? "" : lastLsn.value());
+        g.gauge("lastFetchLatencyMs", (Gauge<Long>) () -> lastFetchLatencyMs);
+        g.gauge("lastBatchSize", (Gauge<Integer>) () -> lastBatchSize);
     }
 
     @Override
@@ -90,6 +118,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         final Object lock = ctx.getCheckpointLock();
         while (running) {
             List<FnDblogJdbcReader.LogRow> batch;
+            long fetchStart = System.nanoTime();
             try {
                 batch = reader.fetchSince(lastLsn);
             } catch (Exception ex) {
@@ -97,6 +126,8 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 sleepInterruptibly(config.getSource().getPollIntervalMs());
                 continue;
             }
+            lastFetchLatencyMs = (System.nanoTime() - fetchStart) / 1_000_000L;
+            lastBatchSize = batch.size();
 
             if (batch.isEmpty()) {
                 sleepInterruptibly(config.getSource().getPollIntervalMs());
@@ -111,18 +142,43 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 }
                 ChangeEvent event = toEvent(meta, row);
                 if (event != null) {
+                    recordMetric(row, event);
                     synchronized (lock) {
                         ctx.collect(event);
                         // advance cursor inside the lock so that on snapshot it is consistent
                         lastLsn = LsnCursor.ofTrusted(row.currentLsn);
                     }
                 } else {
+                    if (undecodableCounter != null) undecodableCounter.inc();
                     // still advance LSN to avoid getting stuck on undecodable rows
                     synchronized (lock) {
                         lastLsn = LsnCursor.ofTrusted(row.currentLsn);
                     }
                 }
             }
+        }
+    }
+
+    private void recordMetric(FnDblogJdbcReader.LogRow row, ChangeEvent event) {
+        switch (row.operation) {
+            case "LOP_INSERT_ROWS":
+                if (insertCounter != null) insertCounter.inc();
+                break;
+            case "LOP_DELETE_ROWS":
+                if (deleteCounter != null) deleteCounter.inc();
+                break;
+            case "LOP_MODIFY_ROW":
+                if (event.getChangedColumns() != null && !event.getChangedColumns().isEmpty()) {
+                    if (updateDecodedCounter != null) updateDecodedCounter.inc();
+                } else {
+                    if (updateRawCounter != null) updateRawCounter.inc();
+                }
+                break;
+            case "LOP_MODIFY_COLUMNS":
+                if (modifyColumnsCounter != null) modifyColumnsCounter.inc();
+                break;
+            default:
+                break;
         }
     }
 
@@ -140,22 +196,50 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 return ChangeEvent.delete(meta.getSchemaName(), meta.getTableName(),
                         row.currentLsn, row.transactionId, before);
             }
-            case "LOP_MODIFY_ROW":
+            case "LOP_MODIFY_ROW": {
+                ModifyRowDecoder.Result r = ModifyRowDecoder.analyze(
+                        meta, row.offsetInRow, row.rowLogContents0, row.rowLogContents1);
+                Map<String, Object> raw = buildUpdateRaw(row);
+                if (r.fullyDecoded != null && !r.fullyDecoded.isEmpty()) {
+                    return ChangeEvent.updateColumns(meta.getSchemaName(), meta.getTableName(),
+                            row.currentLsn, row.transactionId, r.fullyDecoded, raw);
+                }
+                if (r.partialColumn != null) {
+                    // Attribute the partial patch to a column so downstream can decide what to do.
+                    raw.put("partialColumn", r.partialColumn.getName());
+                    raw.put("partialOffsetInColumn", r.partialOffsetInColumn);
+                    raw.put("partialLength", r.partialLength);
+                }
+                return ChangeEvent.updateRaw(meta.getSchemaName(), meta.getTableName(),
+                        row.currentLsn, row.transactionId, raw);
+            }
             case "LOP_MODIFY_COLUMNS": {
-                Map<String, Object> raw = new LinkedHashMap<>();
-                raw.put("operation", row.operation);
-                raw.put("context", row.context);
-                raw.put("allocUnitId", row.allocUnitId);
-                raw.put("offsetInRow", row.offsetInRow);
-                raw.put("rowLogLength", row.rowLogLength);
-                raw.put("oldHex", HexUtil.toHex(row.rowLogContents0));
-                raw.put("newHex", HexUtil.toHex(row.rowLogContents1));
+                // v2 leaves multi-column modifications as raw payload; planned for v3.
+                Map<String, Object> raw = buildUpdateRaw(row);
                 return ChangeEvent.updateRaw(meta.getSchemaName(), meta.getTableName(),
                         row.currentLsn, row.transactionId, raw);
             }
             default:
                 return null;
         }
+    }
+
+    private static Map<String, Object> buildUpdateRaw(FnDblogJdbcReader.LogRow row) {
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("operation", row.operation);
+        raw.put("context", row.context);
+        raw.put("allocUnitId", row.allocUnitId);
+        raw.put("offsetInRow", row.offsetInRow);
+        raw.put("rowLogLength", row.rowLogLength);
+        raw.put("oldHex", HexUtil.toHex(row.rowLogContents0));
+        raw.put("newHex", HexUtil.toHex(row.rowLogContents1));
+        if (row.rowLogContents2 != null && row.rowLogContents2.length > 0) {
+            raw.put("contents2Hex", HexUtil.toHex(row.rowLogContents2));
+        }
+        if (row.rowLogContents3 != null && row.rowLogContents3.length > 0) {
+            raw.put("contents3Hex", HexUtil.toHex(row.rowLogContents3));
+        }
+        return raw;
     }
 
     private void sleepInterruptibly(long ms) {

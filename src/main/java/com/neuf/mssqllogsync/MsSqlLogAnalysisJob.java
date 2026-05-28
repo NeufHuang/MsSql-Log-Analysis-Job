@@ -51,7 +51,7 @@ public class MsSqlLogAnalysisJob {
                 .name("Console-Print-Sink")
                 .uid("console-print-sink");
 
-        LOG.info("Submitting Flink job: MSSQL Log Sync v1 (Console)");
-        env.execute("mssql-log-analysis-job-v1");
+        LOG.info("Submitting Flink job: MSSQL Log Analysis v2 (Console)");
+        env.execute("mssql-log-analysis-job-v2");
     }
 }
