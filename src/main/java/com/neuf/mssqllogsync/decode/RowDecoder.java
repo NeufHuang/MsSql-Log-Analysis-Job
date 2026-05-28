@@ -157,4 +157,23 @@ public final class RowDecoder {
         }
         return out;
     }
+
+    /**
+     * Decodes only the primary-key columns of the row. Used by DELETE events when
+     * {@code source.output.delete.mode = pk-only}. Falls back to {@link #decode(TableMeta, byte[])}
+     * for tables that have no primary key declared.
+     */
+    public static Map<String, Object> decodePk(TableMeta meta, byte[] row) {
+        if (!meta.hasPrimaryKey()) {
+            // No PK on the table; pk-only is meaningless, emit full row instead.
+            return decode(meta, row);
+        }
+        Map<String, Object> all = decode(meta, row);
+        if (all == null) return null;
+        Map<String, Object> pkOnly = ChangeEvent.newRow();
+        for (ColumnMeta c : meta.getPrimaryKeyColumns()) {
+            pkOnly.put(c.getName(), all.get(c.getName()));
+        }
+        return pkOnly;
+    }
 }

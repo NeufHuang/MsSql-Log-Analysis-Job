@@ -4,6 +4,7 @@
 # For Always On read-only secondary use:
 #   jdbc:sqlserver://<replica-host>:1433;databaseName=<db>;applicationIntent=ReadOnly;encrypt=true;trustServerCertificate=true
 source:
+  type: mssql-fn-dblog
   jdbcUrl: "jdbc:sqlserver://REPLACE-HOST:1433;databaseName=REPLACE-DB;encrypt=true;trustServerCertificate=true"
   username: "REPLACE-USER"
   password: "REPLACE-PASSWORD"
@@ -12,6 +13,16 @@ source:
   startLsn: null
   tables:
     - dbo.YourTable
+  output:
+    delete:
+      mode: pk-only          # pk-only | full-row
+    update:
+      mode: changed-only     # changed-only | full-image (full-image: v3 lazy-fetch, not yet implemented)
+
+sink:
+  type: console              # console (kafka/jdbc planned)
+  console:
+    pretty: false
 
 flink:
   checkpointIntervalMs: 10000

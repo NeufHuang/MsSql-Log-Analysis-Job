@@ -1,6 +1,7 @@
 package com.neuf.mssqllogsync.meta;
 
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -19,6 +20,8 @@ public class TableMeta implements Serializable {
     private final List<ColumnMeta> columnsPhysical;
     /** Total declared columns (= NCol expected in row). */
     private final int columnCount;
+    /** Decision artifact computed at load time: does this table need source-side enrich? */
+    private final EnrichPlan enrichPlan;
 
     public TableMeta(long objectId, long partitionId, long allocationUnitId,
                      String schemaName, String tableName,
@@ -30,6 +33,7 @@ public class TableMeta implements Serializable {
         this.tableName = tableName;
         this.columnsPhysical = Collections.unmodifiableList(columnsPhysical);
         this.columnCount = columnsPhysical.size();
+        this.enrichPlan = EnrichPlan.compute(this.columnsPhysical);
     }
 
     public long getObjectId() { return objectId; }
@@ -39,9 +43,27 @@ public class TableMeta implements Serializable {
     public String getTableName() { return tableName; }
     public List<ColumnMeta> getColumnsPhysical() { return columnsPhysical; }
     public int getColumnCount() { return columnCount; }
+    public EnrichPlan getEnrichPlan() { return enrichPlan; }
 
     public String fullName() {
         return schemaName + "." + tableName;
+    }
+
+    /** Primary-key columns in {@code column_id} order; empty list when no PK declared. */
+    public List<ColumnMeta> getPrimaryKeyColumns() {
+        List<ColumnMeta> pk = new ArrayList<>();
+        for (ColumnMeta c : columnsPhysical) {
+            if (c.isPrimaryKey()) pk.add(c);
+        }
+        pk.sort((a, b) -> Integer.compare(a.getColumnId(), b.getColumnId()));
+        return pk;
+    }
+
+    public boolean hasPrimaryKey() {
+        for (ColumnMeta c : columnsPhysical) {
+            if (c.isPrimaryKey()) return true;
+        }
+        return false;
     }
 
     /**
@@ -73,5 +95,49 @@ public class TableMeta implements Serializable {
             if (c.getColumnId() == columnId) return c;
         }
         return null;
+    }
+
+    // ------------------------------------------------------------------
+    // EnrichPlan: per-table decision about whether source-side enrich
+    // (lazy fetch, planned for v3) needs to run for events of this table.
+    // Computed once at load time and serialised with TableMeta.
+    // ------------------------------------------------------------------
+    public static final class EnrichPlan implements Serializable {
+        private static final long serialVersionUID = 1L;
+
+        public final boolean hasVariableColumns;
+        public final boolean hasUnsupportedColumns;
+        /** True when an UPDATE event MAY produce a partially-decoded payload. */
+        public final boolean updateMayBePartial;
+        /** True when DELETE needs full-row anyway (always false: contents0 is self-contained). */
+        public final boolean deleteNeedsEnrich = false;
+
+        private EnrichPlan(boolean hasVariableColumns, boolean hasUnsupportedColumns,
+                           boolean updateMayBePartial) {
+            this.hasVariableColumns = hasVariableColumns;
+            this.hasUnsupportedColumns = hasUnsupportedColumns;
+            this.updateMayBePartial = updateMayBePartial;
+        }
+
+        static EnrichPlan compute(List<ColumnMeta> cols) {
+            boolean hasVar = false;
+            boolean hasUnsupported = false;
+            for (ColumnMeta c : cols) {
+                if (!c.isSupported()) { hasUnsupported = true; continue; }
+                if (!c.isFixed()) hasVar = true;
+            }
+            // UPDATE may be partial whenever variable columns exist (their slice can land
+            // outside any single decodable column) or unsupported columns are present.
+            boolean updatePartial = hasVar || hasUnsupported;
+            return new EnrichPlan(hasVar, hasUnsupported, updatePartial);
+        }
+
+        @Override
+        public String toString() {
+            return "EnrichPlan{hasVar=" + hasVariableColumns
+                    + ", hasUnsupported=" + hasUnsupportedColumns
+                    + ", updateMayBePartial=" + updateMayBePartial
+                    + ", deleteNeedsEnrich=" + deleteNeedsEnrich + "}";
+        }
     }
 }

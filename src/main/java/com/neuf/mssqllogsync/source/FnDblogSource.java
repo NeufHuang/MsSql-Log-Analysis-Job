@@ -45,6 +45,10 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
 
     private transient ListState<String> lsnState;
 
+    // Resolved at open() time from config; cached for hot path.
+    private transient boolean deletePkOnly;
+    private transient boolean updateFullImageRequested;
+
     // ---- Flink Metrics (initialised in open) ----
     private transient Counter insertCounter;
     private transient Counter deleteCounter;
@@ -98,7 +102,41 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 LOG.info("Starting from current max LSN={}", lastLsn);
             }
         }
+        resolveOutputModes();
+        logEnrichPlans();
         registerMetrics();
+    }
+
+    /** Translate string-mode config into hot-path booleans and warn on unimplemented modes. */
+    private void resolveOutputModes() {
+        String deleteMode = config.getSource().getOutput().getDelete().getMode();
+        deletePkOnly = !"full-row".equalsIgnoreCase(deleteMode);
+        if (!"pk-only".equalsIgnoreCase(deleteMode) && !"full-row".equalsIgnoreCase(deleteMode)) {
+            LOG.warn("Unknown source.output.delete.mode='{}'; falling back to pk-only", deleteMode);
+            deletePkOnly = true;
+        }
+        String updateMode = config.getSource().getOutput().getUpdate().getMode();
+        updateFullImageRequested = "full-image".equalsIgnoreCase(updateMode);
+        if (updateFullImageRequested) {
+            LOG.warn("source.output.update.mode='full-image' is not yet implemented (v3 lazy-fetch);"
+                    + " falling back to 'changed-only' for now.");
+        } else if (!"changed-only".equalsIgnoreCase(updateMode)) {
+            LOG.warn("Unknown source.output.update.mode='{}'; falling back to changed-only", updateMode);
+        }
+        LOG.info("Output modes resolved: delete={} update=changed-only (full-image requested={})",
+                deletePkOnly ? "pk-only" : "full-row", updateFullImageRequested);
+    }
+
+    /** One-line per-table summary so operators can see what enrich would be needed. */
+    private void logEnrichPlans() {
+        for (TableMeta meta : schemaCache.all()) {
+            TableMeta.EnrichPlan p = meta.getEnrichPlan();
+            String pk = meta.hasPrimaryKey()
+                    ? meta.getPrimaryKeyColumns().stream().map(c -> c.getName()).reduce((a, b) -> a + "," + b).orElse("")
+                    : "<none>";
+            LOG.info("EnrichDecision table={} pk=[{}] hasVar={} hasUnsupported={} updateMayBePartial={}",
+                    meta.fullName(), pk, p.hasVariableColumns, p.hasUnsupportedColumns, p.updateMayBePartial);
+        }
     }
 
     private void registerMetrics() {
@@ -192,7 +230,9 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                         row.currentLsn, row.transactionId, after);
             }
             case "LOP_DELETE_ROWS": {
-                Map<String, Object> before = RowDecoder.decode(meta, row.rowLogContents0);
+                Map<String, Object> before = deletePkOnly
+                        ? RowDecoder.decodePk(meta, row.rowLogContents0)
+                        : RowDecoder.decode(meta, row.rowLogContents0);
                 if (before == null) return null;
                 return ChangeEvent.delete(meta.getSchemaName(), meta.getTableName(),
                         row.currentLsn, row.transactionId, before);

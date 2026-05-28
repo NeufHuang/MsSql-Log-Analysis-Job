@@ -31,12 +31,14 @@ public class ColumnMeta implements Serializable {
     private final int nullBitPosition;   // 0-based bit position in null bitmap
     private final boolean supported;     // false => skip but keep slot
     private final String unsupportedReason;
+    private final boolean primaryKey;    // true => part of the table's primary key
 
     public ColumnMeta(int columnId, String name, int systemTypeId, String typeName,
                       int maxLength, int precision, int scale, boolean nullable,
                       boolean isFixed, int fixedOffset, int fixedLength,
                       int varIndex, int nullBitPosition,
-                      boolean supported, String unsupportedReason) {
+                      boolean supported, String unsupportedReason,
+                      boolean primaryKey) {
         this.columnId = columnId;
         this.name = name;
         this.systemTypeId = systemTypeId;
@@ -52,6 +54,7 @@ public class ColumnMeta implements Serializable {
         this.nullBitPosition = nullBitPosition;
         this.supported = supported;
         this.unsupportedReason = unsupportedReason;
+        this.primaryKey = primaryKey;
     }
 
     public int getColumnId() { return columnId; }
@@ -69,4 +72,5 @@ public class ColumnMeta implements Serializable {
     public int getNullBitPosition() { return nullBitPosition; }
     public boolean isSupported() { return supported; }
     public String getUnsupportedReason() { return unsupportedReason; }
+    public boolean isPrimaryKey() { return primaryKey; }
 }

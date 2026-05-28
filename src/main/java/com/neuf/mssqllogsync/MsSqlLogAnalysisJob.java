@@ -9,6 +9,7 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.streaming.api.CheckpointingMode;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.functions.sink.RichSinkFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,12 +47,23 @@ public class MsSqlLogAnalysisJob {
                 .name("MSSQL-fn_dblog-Source")
                 .uid("mssql-fn-dblog-source");
 
-        source.addSink(new ConsolePrintSink())
+        RichSinkFunction<ChangeEvent> sink = buildSink(config.getSink());
+        source.addSink(sink)
                 .setParallelism(1)
                 .name("Console-Print-Sink")
                 .uid("console-print-sink");
 
-        LOG.info("Submitting Flink job: MSSQL Log Analysis v2 (Console)");
+        LOG.info("Submitting Flink job: MSSQL Log Analysis v2 (sink={})", config.getSink().getType());
         env.execute("mssql-log-analysis-job-v2");
+    }
+
+    /** Resolve a sink implementation from configuration. Only "console" is wired today. */
+    private static RichSinkFunction<ChangeEvent> buildSink(SyncConfig.SinkConfig sinkCfg) {
+        String type = sinkCfg.getType();
+        if (type == null || "console".equalsIgnoreCase(type)) {
+            return new ConsolePrintSink(sinkCfg.getConsole());
+        }
+        LOG.warn("Sink type '{}' is not implemented yet; falling back to console.", type);
+        return new ConsolePrintSink(sinkCfg.getConsole());
     }
 }

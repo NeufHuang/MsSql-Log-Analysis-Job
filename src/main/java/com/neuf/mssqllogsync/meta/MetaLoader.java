@@ -80,8 +80,12 @@ public final class MetaLoader {
                 TableMeta meta = loadTable(conn, parts[0], parts[1]);
                 if (meta != null) {
                     cache.add(meta);
-                    LOG.info("Loaded meta: {} object_id={} alloc_unit_id={} columns={}",
-                            meta.fullName(), meta.getObjectId(), meta.getAllocationUnitId(), meta.getColumnCount());
+                    LOG.info("Loaded meta: {} object_id={} alloc_unit_id={} columns={} pk={} {}",
+                            meta.fullName(), meta.getObjectId(), meta.getAllocationUnitId(),
+                            meta.getColumnCount(),
+                            meta.getPrimaryKeyColumns().stream().map(ColumnMeta::getName)
+                                    .collect(java.util.stream.Collectors.toList()),
+                            meta.getEnrichPlan());
                 }
             }
         }
@@ -122,7 +126,25 @@ public final class MetaLoader {
         return new TableMeta(objectId, partitionId, allocUnitId, schema, table, cols);
     }
 
+    /** Returns the set of column_ids that participate in the table's primary key, possibly empty. */
+    private java.util.Set<Integer> loadPrimaryKeyColumnIds(Connection conn, long objectId) throws SQLException {
+        String sql =
+                "SELECT ic.column_id " +
+                "FROM sys.indexes i " +
+                "JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id " +
+                "WHERE i.object_id = ? AND i.is_primary_key = 1";
+        java.util.Set<Integer> pkIds = new java.util.HashSet<>();
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, objectId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) pkIds.add(rs.getInt(1));
+            }
+        }
+        return pkIds;
+    }
+
     private List<ColumnMeta> loadColumns(Connection conn, long objectId) throws SQLException {
+        java.util.Set<Integer> pkIds = loadPrimaryKeyColumnIds(conn, objectId);
         String sql =
                 "SELECT c.column_id, c.name, c.system_type_id, t.name AS type_name, " +
                 "       c.max_length, c.precision, c.scale, c.is_nullable, c.is_computed, " +
@@ -211,7 +233,8 @@ public final class MetaLoader {
                     r.maxLength, r.precision, r.scale, r.nullable,
                     true, fixedOffsets.get(r.columnId), fixedLengths.get(r.columnId),
                     -1, r.columnId - 1,
-                    true, null));
+                    true, null,
+                    pkIds.contains(r.columnId)));
         }
         for (RawCol r : varOrdered) {
             result.add(new ColumnMeta(
@@ -219,7 +242,8 @@ public final class MetaLoader {
                     r.maxLength, r.precision, r.scale, r.nullable,
                     false, -1, -1,
                     varIndex.get(r.columnId), r.columnId - 1,
-                    true, null));
+                    true, null,
+                    pkIds.contains(r.columnId)));
         }
         for (Map.Entry<Integer, String> e : unsupportedReasons.entrySet()) {
             RawCol r = raw.stream().filter(x -> x.columnId == e.getKey()).findFirst().orElseThrow();
@@ -228,7 +252,8 @@ public final class MetaLoader {
                     r.maxLength, r.precision, r.scale, r.nullable,
                     false, -1, -1,
                     -1, r.columnId - 1,
-                    false, e.getValue()));
+                    false, e.getValue(),
+                    pkIds.contains(r.columnId)));
             LOG.warn("Column {}.{} unsupported in v1: {}", objectId, r.name, e.getValue());
         }
         return Collections.unmodifiableList(result);
