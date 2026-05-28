@@ -51,7 +51,9 @@ public class FnDblogJdbcReader implements AutoCloseable {
                 "  [Transaction ID], [Transaction Name], " +
                 "  [RowLog Contents 0], [RowLog Contents 1], " +
                 "  [RowLog Contents 2], [RowLog Contents 3], " +
-                "  [Offset in Row] " +
+                "  [RowLog Contents 4], " +
+                "  [Offset in Row], [Modify Size], " +
+                "  [Page ID], [Slot ID] " +
                 "FROM sys.fn_dblog(NULL, NULL) " +
                 "WHERE [Current LSN] > ? " +
                 "  AND [Operation] IN ('LOP_INSERT_ROWS','LOP_DELETE_ROWS','LOP_MODIFY_ROW','LOP_MODIFY_COLUMNS') " +
@@ -108,8 +110,14 @@ public class FnDblogJdbcReader implements AutoCloseable {
                 r.rowLogContents1 = rs.getBytes(8);
                 r.rowLogContents2 = rs.getBytes(9);
                 r.rowLogContents3 = rs.getBytes(10);
-                Object off = rs.getObject(11);
+                r.rowLogContents4 = rs.getBytes(11);
+                Object off = rs.getObject(12);
                 r.offsetInRow = (off == null) ? -1 : ((Number) off).intValue();
+                Object ms = rs.getObject(13);
+                r.modifySize = (ms == null) ? -1 : ((Number) ms).intValue();
+                r.pageId = rs.getString(14);
+                Object slot = rs.getObject(15);
+                r.slotId = (slot == null) ? -1 : ((Number) slot).intValue();
                 r.rowLogLength = (r.rowLogContents0 != null ? r.rowLogContents0.length : 0)
                         + (r.rowLogContents1 != null ? r.rowLogContents1.length : 0);
                 rows.add(r);
@@ -142,11 +150,19 @@ public class FnDblogJdbcReader implements AutoCloseable {
         public byte[] rowLogContents0;
         /** New image bytes for UPDATE; null otherwise. */
         public byte[] rowLogContents1;
-        /** Modified-column metadata for LOP_MODIFY_COLUMNS (column id list). */
+        /** Clustered index key bytes (for LCX_CLUSTERED); NULL for heap. */
         public byte[] rowLogContents2;
-        /** Modified-column lengths for LOP_MODIFY_COLUMNS. */
+        /** Object metadata (contains object_id at bytes[6..9] LE). */
         public byte[] rowLogContents3;
+        /** Additional payload for LOP_MODIFY_COLUMNS. */
+        public byte[] rowLogContents4;
         public int offsetInRow;
+        /** Number of bytes modified (LOP_MODIFY_ROW only). */
+        public int modifySize;
+        /** Physical page identifier, format: "FileId:PageId" (e.g. "0001:000000A8"). */
+        public String pageId;
+        /** Slot index within the page — together with pageId forms the RID for heap tables. */
+        public int slotId;
         public int rowLogLength;
     }
 }
