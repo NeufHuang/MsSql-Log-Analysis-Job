@@ -5,13 +5,19 @@ import com.neuf.mssqllogsync.config.SyncConfig;
 import com.neuf.mssqllogsync.event.ChangeEvent;
 import com.neuf.mssqllogsync.sink.ConsolePrintSink;
 import com.neuf.mssqllogsync.source.FnDblogSource;
+import org.apache.flink.api.common.restartstrategy.RestartStrategies;
+import org.apache.flink.api.common.time.Time;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.runtime.state.storage.FileSystemCheckpointStorage;
 import org.apache.flink.streaming.api.CheckpointingMode;
 import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.sink.RichSinkFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.concurrent.TimeUnit;
 
 /**
  * Flink job entry-point.
@@ -20,8 +26,12 @@ import org.slf4j.LoggerFactory;
  * <pre>
  *   flink run -c com.neuf.mssqllogsync.MsSqlLogAnalysisJob \
  *       mssql-log-analysis-job-1.0.0-SNAPSHOT.jar \
- *       [path/to/application.yaml]
+ *       [path/to/application.yaml] [savepoint-or-checkpoint-path]
  * </pre>
+ *
+ * <p>The optional second argument lets a MiniCluster run (i.e. {@code java -jar}) bootstrap
+ * from a retained checkpoint or savepoint URI. Production Flink clusters should use
+ * {@code flink run -s &lt;path&gt;} instead.
  */
 public class MsSqlLogAnalysisJob {
 
@@ -29,6 +39,7 @@ public class MsSqlLogAnalysisJob {
 
     public static void main(String[] args) throws Exception {
         String configPath = (args != null && args.length > 0) ? args[0] : null;
+        String resumePath = (args != null && args.length > 1) ? args[1] : null;
         SyncConfig config = ConfigLoader.load(configPath);
 
         Configuration flinkCfg = new Configuration();
@@ -36,10 +47,25 @@ public class MsSqlLogAnalysisJob {
         // the system classloader, so we need parent-first resolution to avoid
         // ClassNotFoundException on Flink core classes inside the MiniCluster.
         flinkCfg.setString("classloader.resolve-order", "parent-first");
+        // Pass savepoint default dir via Flink config so `flink savepoint <jobId>`
+        // (without a target arg) lands in the configured location.
+        SyncConfig.FlinkConfig fc = config.getFlink();
+        if (notBlank(fc.getSavepointDir())) {
+            flinkCfg.setString("state.savepoints.dir", fc.getSavepointDir());
+        }
+        if (notBlank(resumePath)) {
+            flinkCfg.setString("execution.savepoint.path", resumePath);
+            // Be lenient: if operator UID set has changed, don't fail the job.
+            flinkCfg.setBoolean("execution.savepoint.ignore-unclaimed-state", true);
+            LOG.info("Resuming from savepoint/checkpoint: {}", resumePath);
+        }
+
         StreamExecutionEnvironment env =
                 StreamExecutionEnvironment.getExecutionEnvironment(flinkCfg);
-        env.setParallelism(config.getFlink().getParallelism());
-        env.enableCheckpointing(config.getFlink().getCheckpointIntervalMs(), CheckpointingMode.AT_LEAST_ONCE);
+        env.setParallelism(fc.getParallelism());
+
+        configureCheckpointing(env, fc);
+        configureRestart(env, fc);
 
         DataStream<ChangeEvent> source = env
                 .addSource(new FnDblogSource(config))
@@ -53,8 +79,74 @@ public class MsSqlLogAnalysisJob {
                 .name("Console-Print-Sink")
                 .uid("console-print-sink");
 
-        LOG.info("Submitting Flink job: MSSQL Log Analysis v2 (sink={})", config.getSink().getType());
-        env.execute("mssql-log-analysis-job-v2");
+        LOG.info("Submitting Flink job: MSSQL Log Analysis v3 (sink={})", config.getSink().getType());
+        env.execute("mssql-log-analysis-job-v3");
+    }
+
+    /**
+     * Wire up checkpointing knobs (interval, mode, timeout, tolerance, persistent storage).
+     * State of FnDblogSource (lastLsn) survives task restarts in all cases; survives JM
+     * restart only when checkpointStorageDir is set.
+     */
+    private static void configureCheckpointing(StreamExecutionEnvironment env, SyncConfig.FlinkConfig fc) {
+        CheckpointingMode mode = "EXACTLY_ONCE".equalsIgnoreCase(fc.getCheckpointingMode())
+                ? CheckpointingMode.EXACTLY_ONCE
+                : CheckpointingMode.AT_LEAST_ONCE;
+        env.enableCheckpointing(fc.getCheckpointIntervalMs(), mode);
+
+        CheckpointConfig cp = env.getCheckpointConfig();
+        cp.setCheckpointTimeout(fc.getCheckpointTimeoutMs());
+        cp.setMinPauseBetweenCheckpoints(fc.getMinPauseBetweenCheckpointsMs());
+        cp.setMaxConcurrentCheckpoints(fc.getMaxConcurrentCheckpoints());
+        cp.setTolerableCheckpointFailureNumber(fc.getTolerableCheckpointFailures());
+        // Keep checkpoints on cancellation so an operator can restart from them.
+        cp.setExternalizedCheckpointCleanup(
+                CheckpointConfig.ExternalizedCheckpointCleanup.RETAIN_ON_CANCELLATION);
+
+        if (notBlank(fc.getCheckpointStorageDir())) {
+            cp.setCheckpointStorage(new FileSystemCheckpointStorage(fc.getCheckpointStorageDir()));
+            LOG.info("Checkpoint storage: {} (persistent)", fc.getCheckpointStorageDir());
+        } else {
+            LOG.warn("Checkpoint storage NOT configured (flink.checkpointStorageDir empty). "
+                    + "State will be lost on JobManager restart. Set a file:// or hdfs:// URI for production.");
+        }
+
+        LOG.info("Checkpointing: interval={}ms mode={} timeout={}ms minPause={}ms maxConcurrent={} tolerableFailures={}",
+                fc.getCheckpointIntervalMs(), mode, fc.getCheckpointTimeoutMs(),
+                fc.getMinPauseBetweenCheckpointsMs(), fc.getMaxConcurrentCheckpoints(),
+                fc.getTolerableCheckpointFailures());
+    }
+
+    /** Auto-recover from transient task failures (e.g. JDBC timeout, network blip). */
+    private static void configureRestart(StreamExecutionEnvironment env, SyncConfig.FlinkConfig fc) {
+        String strategy = fc.getRestartStrategy() == null ? "" : fc.getRestartStrategy().toLowerCase();
+        switch (strategy) {
+            case "none":
+                env.setRestartStrategy(RestartStrategies.noRestart());
+                LOG.info("Restart strategy: none");
+                break;
+            case "exponential-delay":
+                env.setRestartStrategy(RestartStrategies.exponentialDelayRestart(
+                        Time.milliseconds(fc.getRestartDelayMs()),
+                        Time.minutes(5),
+                        2.0,
+                        Time.hours(1),
+                        0.1));
+                LOG.info("Restart strategy: exponential-delay initial={}ms", fc.getRestartDelayMs());
+                break;
+            case "fixed-delay":
+            default:
+                env.setRestartStrategy(RestartStrategies.fixedDelayRestart(
+                        fc.getRestartAttempts(),
+                        Time.of(fc.getRestartDelayMs(), TimeUnit.MILLISECONDS)));
+                LOG.info("Restart strategy: fixed-delay attempts={} delay={}ms",
+                        fc.getRestartAttempts(), fc.getRestartDelayMs());
+                break;
+        }
+    }
+
+    private static boolean notBlank(String s) {
+        return s != null && !s.trim().isEmpty();
     }
 
     /** Resolve a sink implementation from configuration. Only "console" is wired today. */

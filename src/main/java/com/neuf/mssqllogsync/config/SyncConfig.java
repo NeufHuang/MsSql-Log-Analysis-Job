@@ -144,10 +144,75 @@ public class SyncConfig implements Serializable {
         private long checkpointIntervalMs = 10000L;
         private int parallelism = 1;
 
+        /**
+         * Checkpoint tuning. EXACTLY_ONCE is recommended for state recovery semantics,
+         * but our source is at-least-once by nature (poll-based, no transactional read).
+         * Default keeps current behaviour. Allowed: "AT_LEAST_ONCE" | "EXACTLY_ONCE".
+         */
+        private String checkpointingMode = "AT_LEAST_ONCE";
+        /** Hard ceiling on a single checkpoint duration. */
+        private long checkpointTimeoutMs = 60_000L;
+        /** Minimum pause between two checkpoints; prevents back-to-back attempts. */
+        private long minPauseBetweenCheckpointsMs = 2_000L;
+        /** How many checkpoints can be in flight at once. */
+        private int maxConcurrentCheckpoints = 1;
+        /** Consecutive failed checkpoints tolerated before failing the job. 0 = fail immediately. */
+        private int tolerableCheckpointFailures = 3;
+
+        /**
+         * Persistent checkpoint storage. Empty = use Flink's default (jobmanager memory,
+         * not persistent — fine for local dev, NOT safe for production restart).
+         * Set to a directory URI like "file:///var/lib/mssql-log-sync/checkpoints"
+         * or "hdfs://..." / "s3://..." for persistence across JM restarts.
+         */
+        private String checkpointStorageDir = "";
+        /** Savepoint default directory; used by `flink savepoint` if not overridden on CLI. */
+        private String savepointDir = "";
+
+        /**
+         * Restart strategy on operator/task failure (e.g. transient JDBC drop).
+         * Allowed: "none" | "fixed-delay" | "exponential-delay".
+         */
+        private String restartStrategy = "fixed-delay";
+        /** fixed-delay: attempts; exponential-delay: ignored. */
+        private int restartAttempts = Integer.MAX_VALUE;
+        /** fixed-delay: delay between attempts. */
+        private long restartDelayMs = 5_000L;
+
         public long getCheckpointIntervalMs() { return checkpointIntervalMs; }
         public void setCheckpointIntervalMs(long checkpointIntervalMs) { this.checkpointIntervalMs = checkpointIntervalMs; }
 
         public int getParallelism() { return parallelism; }
         public void setParallelism(int parallelism) { this.parallelism = parallelism; }
+
+        public String getCheckpointingMode() { return checkpointingMode; }
+        public void setCheckpointingMode(String checkpointingMode) { this.checkpointingMode = checkpointingMode; }
+
+        public long getCheckpointTimeoutMs() { return checkpointTimeoutMs; }
+        public void setCheckpointTimeoutMs(long checkpointTimeoutMs) { this.checkpointTimeoutMs = checkpointTimeoutMs; }
+
+        public long getMinPauseBetweenCheckpointsMs() { return minPauseBetweenCheckpointsMs; }
+        public void setMinPauseBetweenCheckpointsMs(long minPauseBetweenCheckpointsMs) { this.minPauseBetweenCheckpointsMs = minPauseBetweenCheckpointsMs; }
+
+        public int getMaxConcurrentCheckpoints() { return maxConcurrentCheckpoints; }
+        public void setMaxConcurrentCheckpoints(int maxConcurrentCheckpoints) { this.maxConcurrentCheckpoints = maxConcurrentCheckpoints; }
+
+        public int getTolerableCheckpointFailures() { return tolerableCheckpointFailures; }
+        public void setTolerableCheckpointFailures(int tolerableCheckpointFailures) { this.tolerableCheckpointFailures = tolerableCheckpointFailures; }
+
+        public String getCheckpointStorageDir() { return checkpointStorageDir; }
+        public void setCheckpointStorageDir(String checkpointStorageDir) { this.checkpointStorageDir = checkpointStorageDir; }
+
+        public String getSavepointDir() { return savepointDir; }
+        public void setSavepointDir(String savepointDir) { this.savepointDir = savepointDir; }
+
+        public String getRestartStrategy() { return restartStrategy; }
+        public void setRestartStrategy(String restartStrategy) { this.restartStrategy = restartStrategy; }
+
+        public int getRestartAttempts() { return restartAttempts; }
+        public void setRestartAttempts(int restartAttempts) { this.restartAttempts = restartAttempts; }
+
+        public long getRestartDelayMs() { return restartDelayMs; }
+        public void setRestartDelayMs(long restartDelayMs) { this.restartDelayMs = restartDelayMs; }
     }
 }

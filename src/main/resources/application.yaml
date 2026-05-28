@@ -25,5 +25,21 @@ sink:
     pretty: false
 
 flink:
+  # Checkpoint controls how often FnDblogSource's lastLsn is persisted.
   checkpointIntervalMs: 10000
   parallelism: 1
+  # AT_LEAST_ONCE matches our poll-based source semantics; EXACTLY_ONCE is allowed but
+  # gives no extra guarantee here (the source is not transactional).
+  checkpointingMode: AT_LEAST_ONCE
+  checkpointTimeoutMs: 60000
+  minPauseBetweenCheckpointsMs: 2000
+  maxConcurrentCheckpoints: 1
+  tolerableCheckpointFailures: 3
+  # Persistent storage URI. REQUIRED for production so state survives JobManager restart.
+  # Empty = in-memory (dev only).
+  checkpointStorageDir: ""      # e.g. file:///var/lib/mssql-log-sync/checkpoints
+  savepointDir: ""              # e.g. file:///var/lib/mssql-log-sync/savepoints
+  # Restart strategy on task failure (transient JDBC drop / fn_dblog timeout).
+  restartStrategy: fixed-delay  # none | fixed-delay | exponential-delay
+  restartAttempts: 2147483647   # MAX_VALUE = forever (only fixed-delay)
+  restartDelayMs: 5000
