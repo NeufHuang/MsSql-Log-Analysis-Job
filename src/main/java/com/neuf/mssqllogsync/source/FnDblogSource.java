@@ -21,6 +21,7 @@ import org.apache.flink.streaming.api.functions.source.RichSourceFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -200,15 +201,22 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 ModifyRowDecoder.Result r = ModifyRowDecoder.analyze(
                         meta, row.offsetInRow, row.rowLogContents0, row.rowLogContents1);
                 Map<String, Object> raw = buildUpdateRaw(row);
-                if (r.fullyDecoded != null && !r.fullyDecoded.isEmpty()) {
-                    return ChangeEvent.updateColumns(meta.getSchemaName(), meta.getTableName(),
-                            row.currentLsn, row.transactionId, r.fullyDecoded, raw);
+                // Expose every partial column the slice touched (multiple are possible when
+                // the slice spans more than one column).
+                if (r.partials != null && !r.partials.isEmpty()) {
+                    List<Map<String, Object>> arr = new ArrayList<>(r.partials.size());
+                    for (ModifyRowDecoder.PartialColumn p : r.partials) {
+                        Map<String, Object> m = new LinkedHashMap<>();
+                        m.put("column", p.column);
+                        m.put("offsetInColumn", p.offsetInColumn);
+                        m.put("length", p.length);
+                        arr.add(m);
+                    }
+                    raw.put("partialColumns", arr);
                 }
-                if (r.partialColumn != null) {
-                    // Attribute the partial patch to a column so downstream can decide what to do.
-                    raw.put("partialColumn", r.partialColumn.getName());
-                    raw.put("partialOffsetInColumn", r.partialOffsetInColumn);
-                    raw.put("partialLength", r.partialLength);
+                if (r.decoded != null && !r.decoded.isEmpty()) {
+                    return ChangeEvent.updateColumns(meta.getSchemaName(), meta.getTableName(),
+                            row.currentLsn, row.transactionId, r.decoded, raw);
                 }
                 return ChangeEvent.updateRaw(meta.getSchemaName(), meta.getTableName(),
                         row.currentLsn, row.transactionId, raw);
