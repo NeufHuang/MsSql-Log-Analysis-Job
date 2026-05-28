@@ -73,9 +73,83 @@ public class CollectModifyColumnsSamples {
             seedRow(conn, baseId + 7, "S-H", "HHH-init-long-title-string", new BigDecimal("80.0000"), true);
             updateSingleVar(conn, baseId + 7, "short");
 
+            // ------- I/J/K/L/M: pure fixed-only updates to reverse-engineer LOP_MODIFY_COLUMNS -------
+            // I: Amount only, value-magnitude change (decimal precision boundary)
+            seedRow(conn, baseId + 8, "S-I", "III-init", new BigDecimal("1.0000"), true);
+            updateAmountOnly(conn, baseId + 8, new BigDecimal("99999999.9999"));
+            // J: CreatedAt only
+            seedRow(conn, baseId + 9, "S-J", "JJJ-init", new BigDecimal("10.0000"), true);
+            updateCreatedAtOnly(conn, baseId + 9, LocalDateTime.now().plusDays(7).withNano(0));
+            // K: IsActive only (already covered as bit-flip in RunChanges, repeated here for symmetry)
+            seedRow(conn, baseId + 10, "S-K", "KKK-init", new BigDecimal("10.0000"), true);
+            updateIsActiveOnly(conn, baseId + 10, false);
+            // L: Amount + CreatedAt (two fixed, both multi-byte)
+            seedRow(conn, baseId + 11, "S-L", "LLL-init", new BigDecimal("10.0000"), true);
+            updateAmountAndCreatedAt(conn, baseId + 11, new BigDecimal("42.4242"), LocalDateTime.now().plusDays(3).withNano(0));
+            // M: CreatedAt + IsActive (multi-byte fixed + 1-byte fixed)
+            seedRow(conn, baseId + 12, "S-M", "MMM-init", new BigDecimal("10.0000"), true);
+            updateCreatedAtAndIsActive(conn, baseId + 12, LocalDateTime.now().plusDays(5).withNano(0), false);
+            // N: same as C (Amount+IsActive) but different values to confirm scenario C is reproducible
+            seedRow(conn, baseId + 13, "S-N", "NNN-init", new BigDecimal("10.0000"), true);
+            updateAmountAndIsActive(conn, baseId + 13, new BigDecimal("77.7777"), false);
+
             System.out.println("[samples] done. base=" + baseId + " (used ids "
-                    + baseId + ".." + (baseId + 7) + ")");
+                    + baseId + ".." + (baseId + 13) + ")");
         }
+    }
+
+    private static void updateAmountOnly(Connection c, int id, BigDecimal amt) throws SQLException, InterruptedException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "UPDATE dbo.SyncOrders SET Amount = ? WHERE Id = ?")) {
+            ps.setBigDecimal(1, amt); ps.setInt(2, id); ps.executeUpdate();
+        }
+        System.out.println("[scn] I  id=" + id + " UPDATE Amount only (single fixed multi-byte)");
+        Thread.sleep(500);
+    }
+
+    private static void updateCreatedAtOnly(Connection c, int id, LocalDateTime ts) throws SQLException, InterruptedException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "UPDATE dbo.SyncOrders SET CreatedAt = ? WHERE Id = ?")) {
+            ps.setTimestamp(1, Timestamp.valueOf(ts)); ps.setInt(2, id); ps.executeUpdate();
+        }
+        System.out.println("[scn] J  id=" + id + " UPDATE CreatedAt only (single fixed)");
+        Thread.sleep(500);
+    }
+
+    private static void updateIsActiveOnly(Connection c, int id, boolean flag) throws SQLException, InterruptedException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "UPDATE dbo.SyncOrders SET IsActive = ? WHERE Id = ?")) {
+            ps.setBoolean(1, flag); ps.setInt(2, id); ps.executeUpdate();
+        }
+        System.out.println("[scn] K  id=" + id + " UPDATE IsActive only (bit)");
+        Thread.sleep(500);
+    }
+
+    private static void updateAmountAndCreatedAt(Connection c, int id, BigDecimal amt, LocalDateTime ts) throws SQLException, InterruptedException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "UPDATE dbo.SyncOrders SET Amount = ?, CreatedAt = ? WHERE Id = ?")) {
+            ps.setBigDecimal(1, amt); ps.setTimestamp(2, Timestamp.valueOf(ts)); ps.setInt(3, id); ps.executeUpdate();
+        }
+        System.out.println("[scn] L  id=" + id + " UPDATE Amount+CreatedAt (two multi-byte fixed)");
+        Thread.sleep(500);
+    }
+
+    private static void updateCreatedAtAndIsActive(Connection c, int id, LocalDateTime ts, boolean flag) throws SQLException, InterruptedException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "UPDATE dbo.SyncOrders SET CreatedAt = ?, IsActive = ? WHERE Id = ?")) {
+            ps.setTimestamp(1, Timestamp.valueOf(ts)); ps.setBoolean(2, flag); ps.setInt(3, id); ps.executeUpdate();
+        }
+        System.out.println("[scn] M  id=" + id + " UPDATE CreatedAt+IsActive (multi-byte + 1-byte fixed)");
+        Thread.sleep(500);
+    }
+
+    private static void updateAmountAndIsActive(Connection c, int id, BigDecimal amt, boolean flag) throws SQLException, InterruptedException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "UPDATE dbo.SyncOrders SET Amount = ?, IsActive = ? WHERE Id = ?")) {
+            ps.setBigDecimal(1, amt); ps.setBoolean(2, flag); ps.setInt(3, id); ps.executeUpdate();
+        }
+        System.out.println("[scn] N  id=" + id + " UPDATE Amount+IsActive (repeat of C with different values)");
+        Thread.sleep(500);
     }
 
     // ------------------- helpers -------------------
