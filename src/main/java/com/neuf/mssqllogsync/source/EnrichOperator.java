@@ -116,6 +116,11 @@ public class EnrichOperator extends RichFlatMapFunction<ChangeEvent, ChangeEvent
         Map<String, Object> beforeImage = buildBeforeImage(afterImage, event.getChangedColumns());
         ChangeEvent enriched = ChangeEvent.updateFull(event.getSchema(), event.getTable(),
                 event.getLsn(), event.getTranId(), beforeImage, afterImage);
+        // Preserve PK on the enriched event (incoming partial event already carried it,
+        // but updateFull(...) is a fresh instance).
+        enriched.setPrimaryKey(event.getPrimaryKey() != null
+                ? event.getPrimaryKey()
+                : PkExtractor.fromRowMap(meta, afterImage));
         if (enrichedCounter != null) enrichedCounter.inc();
         out.collect(enriched);
     }
@@ -127,12 +132,16 @@ public class EnrichOperator extends RichFlatMapFunction<ChangeEvent, ChangeEvent
     private static ChangeEvent downgrade(ChangeEvent event) {
         Map<String, ChangeEvent.ColumnChange> decoded = event.getChangedColumns();
         Map<String, Object> raw = event.getRaw();
+        ChangeEvent out;
         if (decoded != null && !decoded.isEmpty()) {
-            return ChangeEvent.updateColumns(event.getSchema(), event.getTable(),
+            out = ChangeEvent.updateColumns(event.getSchema(), event.getTable(),
                     event.getLsn(), event.getTranId(), decoded, raw);
+        } else {
+            out = ChangeEvent.updateRaw(event.getSchema(), event.getTable(),
+                    event.getLsn(), event.getTranId(), raw);
         }
-        return ChangeEvent.updateRaw(event.getSchema(), event.getTable(),
-                event.getLsn(), event.getTranId(), raw);
+        out.setPrimaryKey(event.getPrimaryKey());
+        return out;
     }
 
     /**

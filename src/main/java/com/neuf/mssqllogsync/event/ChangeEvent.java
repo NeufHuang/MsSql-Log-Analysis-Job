@@ -28,6 +28,13 @@ public class ChangeEvent implements Serializable {
      */
     private Object[] pkValuesForEnrich;
 
+    /**
+     * Primary-key map (column name -> value), populated by the Source / EnrichOperator on a
+     * best-effort basis. Used by downstream sinks (Kafka, Doris) for partition key / upsert
+     * routing. May be null when PK cannot be determined (e.g. raw partial UPDATE).
+     */
+    private Map<String, Object> primaryKey;
+
     public ChangeEvent() {}
 
     public static ChangeEvent insert(String schema, String table, String lsn, String tranId, Map<String, Object> after) {
@@ -161,6 +168,8 @@ public class ChangeEvent implements Serializable {
     public void setChangedColumns(Map<String, ColumnChange> changedColumns) { this.changedColumns = changedColumns; }
     public Object[] getPkValuesForEnrich() { return pkValuesForEnrich; }
     public void setPkValuesForEnrich(Object[] pkValuesForEnrich) { this.pkValuesForEnrich = pkValuesForEnrich; }
+    public Map<String, Object> getPrimaryKey() { return primaryKey; }
+    public void setPrimaryKey(Map<String, Object> primaryKey) { this.primaryKey = primaryKey; }
     /** True if this event was emitted by Source as a partial UPDATE awaiting enrichment. */
     public boolean needsEnrich() {
         return op == OpType.UPDATE && pkValuesForEnrich != null && after == null;

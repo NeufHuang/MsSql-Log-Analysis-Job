@@ -1,7 +1,9 @@
 package com.neuf.mssqllogsync.config;
 
 import java.io.Serializable;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Job-wide configuration loaded from application.yaml.
@@ -151,15 +153,19 @@ public class SyncConfig implements Serializable {
     // ----------------------------------------------------------------------
     public static class SinkConfig implements Serializable {
         private static final long serialVersionUID = 1L;
-        /** Sink type identifier; only "console" is implemented today. */
+        /** Sink type identifier; "console" (default) or "kafka". */
         private String type = "console";
         private ConsoleSinkConfig console = new ConsoleSinkConfig();
+        private KafkaSinkConfig kafka = new KafkaSinkConfig();
 
         public String getType() { return type; }
         public void setType(String type) { this.type = type; }
 
         public ConsoleSinkConfig getConsole() { return console; }
         public void setConsole(ConsoleSinkConfig console) { this.console = console; }
+
+        public KafkaSinkConfig getKafka() { return kafka; }
+        public void setKafka(KafkaSinkConfig kafka) { this.kafka = kafka; }
     }
 
     public static class ConsoleSinkConfig implements Serializable {
@@ -169,6 +175,98 @@ public class SyncConfig implements Serializable {
 
         public boolean isPretty() { return pretty; }
         public void setPretty(boolean pretty) { this.pretty = pretty; }
+    }
+
+    /**
+     * Kafka sink configuration. Wired via Flink 1.18 KafkaSink (DataStream.sinkTo).
+     * Defaults assume a single-broker localhost setup; production should override
+     * {@code bootstrapServers}, {@code routing}, and {@code delivery} explicitly.
+     */
+    public static class KafkaSinkConfig implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private String bootstrapServers = "localhost:9092";
+        /** Wire format. Today: "debezium-json" (only). */
+        private String format = "debezium-json";
+        private KafkaRoutingConfig routing = new KafkaRoutingConfig();
+        private KafkaDeliveryConfig delivery = new KafkaDeliveryConfig();
+        private KafkaKeyConfig key = new KafkaKeyConfig();
+        /** Optional Debezium connector identity surfaced inside source.* envelope. */
+        private String connectorName = "mssql-log-sync";
+        private String connectorVersion = "1.0.0";
+        /** Reported under source.db; null = leave field null. */
+        private String databaseName;
+        /** Extra raw producer properties (e.g. acks, compression.type, linger.ms). */
+        private Map<String, String> producerProps = new LinkedHashMap<>();
+
+        public String getBootstrapServers() { return bootstrapServers; }
+        public void setBootstrapServers(String bootstrapServers) { this.bootstrapServers = bootstrapServers; }
+
+        public String getFormat() { return format; }
+        public void setFormat(String format) { this.format = format; }
+
+        public KafkaRoutingConfig getRouting() { return routing; }
+        public void setRouting(KafkaRoutingConfig routing) { this.routing = routing; }
+
+        public KafkaDeliveryConfig getDelivery() { return delivery; }
+        public void setDelivery(KafkaDeliveryConfig delivery) { this.delivery = delivery; }
+
+        public KafkaKeyConfig getKey() { return key; }
+        public void setKey(KafkaKeyConfig key) { this.key = key; }
+
+        public String getConnectorName() { return connectorName; }
+        public void setConnectorName(String connectorName) { this.connectorName = connectorName; }
+
+        public String getConnectorVersion() { return connectorVersion; }
+        public void setConnectorVersion(String connectorVersion) { this.connectorVersion = connectorVersion; }
+
+        public String getDatabaseName() { return databaseName; }
+        public void setDatabaseName(String databaseName) { this.databaseName = databaseName; }
+
+        public Map<String, String> getProducerProps() { return producerProps; }
+        public void setProducerProps(Map<String, String> producerProps) { this.producerProps = producerProps; }
+    }
+
+    public static class KafkaRoutingConfig implements Serializable {
+        private static final long serialVersionUID = 1L;
+        /** "single" or "per-table". */
+        private String mode = "per-table";
+        /** Used when mode="single": the literal topic name. */
+        private String topic = "mssql.cdc";
+        /** Used when mode="per-table": topic = "{topicPrefix}.{schema}.{table}". */
+        private String topicPrefix = "mssql";
+
+        public String getMode() { return mode; }
+        public void setMode(String mode) { this.mode = mode; }
+        public String getTopic() { return topic; }
+        public void setTopic(String topic) { this.topic = topic; }
+        public String getTopicPrefix() { return topicPrefix; }
+        public void setTopicPrefix(String topicPrefix) { this.topicPrefix = topicPrefix; }
+    }
+
+    public static class KafkaDeliveryConfig implements Serializable {
+        private static final long serialVersionUID = 1L;
+        /** "at-least-once" (idempotent producer) or "exactly-once" (Flink 2PC + Kafka tx). */
+        private String semantic = "at-least-once";
+        /** Required when semantic="exactly-once". Per Flink doc must be unique per job. */
+        private String transactionalIdPrefix = "mssql-log-sync";
+        /** Producer transaction.timeout.ms; ignored unless exactly-once. */
+        private long transactionTimeoutMs = 900_000L;
+
+        public String getSemantic() { return semantic; }
+        public void setSemantic(String semantic) { this.semantic = semantic; }
+        public String getTransactionalIdPrefix() { return transactionalIdPrefix; }
+        public void setTransactionalIdPrefix(String transactionalIdPrefix) { this.transactionalIdPrefix = transactionalIdPrefix; }
+        public long getTransactionTimeoutMs() { return transactionTimeoutMs; }
+        public void setTransactionTimeoutMs(long transactionTimeoutMs) { this.transactionTimeoutMs = transactionTimeoutMs; }
+    }
+
+    public static class KafkaKeyConfig implements Serializable {
+        private static final long serialVersionUID = 1L;
+        /** "pk" (default), "table", or "none". */
+        private String strategy = "pk";
+
+        public String getStrategy() { return strategy; }
+        public void setStrategy(String strategy) { this.strategy = strategy; }
     }
 
     // ----------------------------------------------------------------------

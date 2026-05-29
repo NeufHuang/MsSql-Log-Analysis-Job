@@ -4,17 +4,19 @@ import com.neuf.mssqllogsync.config.ConfigLoader;
 import com.neuf.mssqllogsync.config.SyncConfig;
 import com.neuf.mssqllogsync.event.ChangeEvent;
 import com.neuf.mssqllogsync.sink.ConsolePrintSink;
+import com.neuf.mssqllogsync.sink.kafka.KafkaSinkBuilder;
 import com.neuf.mssqllogsync.source.EnrichOperator;
 import com.neuf.mssqllogsync.source.FnDblogSource;
 import org.apache.flink.api.common.restartstrategy.RestartStrategies;
 import org.apache.flink.api.common.time.Time;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.connector.kafka.sink.KafkaSink;
 import org.apache.flink.runtime.state.storage.FileSystemCheckpointStorage;
 import org.apache.flink.streaming.api.CheckpointingMode;
 import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.datastream.KeyedStream;
 import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
-import org.apache.flink.streaming.api.functions.sink.RichSinkFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -83,12 +85,9 @@ public class MsSqlLogAnalysisJob {
                 .uid("enrich-lazy-fetch");
 
         int sinkParallelism = Math.max(1, fc.getSinkParallelism());
-        RichSinkFunction<ChangeEvent> sink = buildSink(config.getSink());
-        enriched.keyBy(MsSqlLogAnalysisJob::tableKey)
-                .addSink(sink)
-                .setParallelism(sinkParallelism)
-                .name("Console-Print-Sink")
-                .uid("console-print-sink");
+        KeyedStream<ChangeEvent, String> keyedForSink =
+                enriched.keyBy(MsSqlLogAnalysisJob::tableKey);
+        attachSink(keyedForSink, config.getSink(), sinkParallelism);
 
         LOG.info("Submitting Flink job: MSSQL Log Analysis v3 (sink={} enrichParallelism={} sinkParallelism={})",
                 config.getSink().getType(), enrichParallelism, sinkParallelism);
@@ -166,13 +165,43 @@ public class MsSqlLogAnalysisJob {
         return s != null && !s.trim().isEmpty();
     }
 
-    /** Resolve a sink implementation from configuration. Only "console" is wired today. */
-    private static RichSinkFunction<ChangeEvent> buildSink(SyncConfig.SinkConfig sinkCfg) {
-        String type = sinkCfg.getType();
-        if (type == null || "console".equalsIgnoreCase(type)) {
-            return new ConsolePrintSink(sinkCfg.getConsole());
+    /**
+     * Attach the configured sink to the keyed stream. Console sinks use the legacy
+     * {@code addSink} (RichSinkFunction) API; Kafka uses the Flink 1.18 unified
+     * {@link KafkaSink} via {@code sinkTo}.
+     */
+    private static void attachSink(KeyedStream<ChangeEvent, String> stream,
+                                   SyncConfig.SinkConfig sinkCfg,
+                                   int sinkParallelism) {
+        String type = sinkCfg.getType() == null ? "console" : sinkCfg.getType().toLowerCase();
+        switch (type) {
+            case "kafka":
+                KafkaSink<ChangeEvent> kafka = KafkaSinkBuilder.build(sinkCfg.getKafka());
+                stream.sinkTo(kafka)
+                        .setParallelism(sinkParallelism)
+                        .name("Kafka-Sink")
+                        .uid("kafka-sink");
+                LOG.info("Sink wired: kafka (bootstrap={}, format={}, routing.mode={}, delivery={})",
+                        sinkCfg.getKafka().getBootstrapServers(),
+                        sinkCfg.getKafka().getFormat(),
+                        sinkCfg.getKafka().getRouting() != null
+                                ? sinkCfg.getKafka().getRouting().getMode() : "per-table",
+                        sinkCfg.getKafka().getDelivery() != null
+                                ? sinkCfg.getKafka().getDelivery().getSemantic() : "at-least-once");
+                return;
+            case "console":
+                stream.addSink(new ConsolePrintSink(sinkCfg.getConsole()))
+                        .setParallelism(sinkParallelism)
+                        .name("Console-Print-Sink")
+                        .uid("console-print-sink");
+                LOG.info("Sink wired: console (pretty={})", sinkCfg.getConsole().isPretty());
+                return;
+            default:
+                LOG.warn("Sink type '{}' is not implemented yet; falling back to console.", type);
+                stream.addSink(new ConsolePrintSink(sinkCfg.getConsole()))
+                        .setParallelism(sinkParallelism)
+                        .name("Console-Print-Sink")
+                        .uid("console-print-sink");
         }
-        LOG.warn("Sink type '{}' is not implemented yet; falling back to console.", type);
-        return new ConsolePrintSink(sinkCfg.getConsole());
     }
 }

@@ -239,16 +239,20 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
             case "LOP_INSERT_ROWS": {
                 Map<String, Object> after = RowDecoder.decode(meta, row.rowLogContents0);
                 if (after == null) return null;
-                return ChangeEvent.insert(meta.getSchemaName(), meta.getTableName(),
+                ChangeEvent e = ChangeEvent.insert(meta.getSchemaName(), meta.getTableName(),
                         row.currentLsn, row.transactionId, after);
+                e.setPrimaryKey(PkExtractor.fromRowMap(meta, after));
+                return e;
             }
             case "LOP_DELETE_ROWS": {
                 Map<String, Object> before = deletePkOnly
                         ? RowDecoder.decodePk(meta, row.rowLogContents0)
                         : RowDecoder.decode(meta, row.rowLogContents0);
                 if (before == null) return null;
-                return ChangeEvent.delete(meta.getSchemaName(), meta.getTableName(),
+                ChangeEvent e = ChangeEvent.delete(meta.getSchemaName(), meta.getTableName(),
                         row.currentLsn, row.transactionId, before);
+                e.setPrimaryKey(PkExtractor.fromRowMap(meta, before));
+                return e;
             }
             case "LOP_MODIFY_ROW": {
                 return handleModifyRow(meta, row);
@@ -283,21 +287,32 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         if (updateFullImageRequested && meta.hasPrimaryKey()) {
             Object[] pk = PkExtractor.extract(meta, row.rowLogContents2);
             if (pk != null) {
-                return ChangeEvent.updateNeedsEnrich(meta.getSchemaName(), meta.getTableName(),
+                ChangeEvent e = ChangeEvent.updateNeedsEnrich(meta.getSchemaName(), meta.getTableName(),
                         row.currentLsn, row.transactionId, r.decoded, raw, pk);
+                e.setPrimaryKey(PkExtractor.asMap(meta, pk));
+                return e;
             }
             // PK extraction failed — fall through to partial output so the cursor still advances.
             LOG.debug("PkExtractor returned null for {} at lsn={}; emitting partial fallback",
                     meta.fullName(), row.currentLsn);
         }
 
+        // Try to capture PK from contents2 even when not enriching, for downstream Kafka key.
+        Map<String, Object> pkMap = meta.hasPrimaryKey()
+                ? PkExtractor.asMap(meta, PkExtractor.extract(meta, row.rowLogContents2))
+                : null;
+
         // Fallback: column-level or raw output
         if (r.decoded != null && !r.decoded.isEmpty()) {
-            return ChangeEvent.updateColumns(meta.getSchemaName(), meta.getTableName(),
+            ChangeEvent e = ChangeEvent.updateColumns(meta.getSchemaName(), meta.getTableName(),
                     row.currentLsn, row.transactionId, r.decoded, raw);
+            e.setPrimaryKey(pkMap);
+            return e;
         }
-        return ChangeEvent.updateRaw(meta.getSchemaName(), meta.getTableName(),
+        ChangeEvent e = ChangeEvent.updateRaw(meta.getSchemaName(), meta.getTableName(),
                 row.currentLsn, row.transactionId, raw);
+        e.setPrimaryKey(pkMap);
+        return e;
     }
 
     private ChangeEvent handleModifyColumns(TableMeta meta, FnDblogJdbcReader.LogRow row) {
@@ -307,13 +322,20 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         if (updateFullImageRequested && meta.hasPrimaryKey()) {
             Object[] pk = PkExtractor.extract(meta, row.rowLogContents2);
             if (pk != null) {
-                return ChangeEvent.updateNeedsEnrich(meta.getSchemaName(), meta.getTableName(),
+                ChangeEvent e = ChangeEvent.updateNeedsEnrich(meta.getSchemaName(), meta.getTableName(),
                         row.currentLsn, row.transactionId, null, raw, pk);
+                e.setPrimaryKey(PkExtractor.asMap(meta, pk));
+                return e;
             }
         }
 
-        return ChangeEvent.updateRaw(meta.getSchemaName(), meta.getTableName(),
+        Map<String, Object> pkMap = meta.hasPrimaryKey()
+                ? PkExtractor.asMap(meta, PkExtractor.extract(meta, row.rowLogContents2))
+                : null;
+        ChangeEvent e = ChangeEvent.updateRaw(meta.getSchemaName(), meta.getTableName(),
                 row.currentLsn, row.transactionId, raw);
+        e.setPrimaryKey(pkMap);
+        return e;
     }
 
     private static Map<String, Object> buildUpdateRaw(FnDblogJdbcReader.LogRow row) {

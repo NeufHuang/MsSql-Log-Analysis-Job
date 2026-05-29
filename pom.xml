@@ -18,6 +18,8 @@
         <maven.compiler.source>11</maven.compiler.source>
         <maven.compiler.target>11</maven.compiler.target>
         <flink.version>1.18.1</flink.version>
+        <flink.connector.kafka.version>3.1.0-1.18</flink.connector.kafka.version>
+        <kafka.clients.version>3.4.0</kafka.clients.version>
         <mssql.jdbc.version>12.6.1.jre11</mssql.jdbc.version>
         <jackson.version>2.15.3</jackson.version>
         <snakeyaml.version>2.2</snakeyaml.version>
@@ -41,6 +43,23 @@
             <groupId>org.apache.flink</groupId>
             <artifactId>flink-runtime-web</artifactId>
             <version>${flink.version}</version>
+        </dependency>
+
+        <!-- Kafka sink (Flink 1.18 KafkaSink API) -->
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-connector-base</artifactId>
+            <version>${flink.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-connector-kafka</artifactId>
+            <version>${flink.connector.kafka.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.kafka</groupId>
+            <artifactId>kafka-clients</artifactId>
+            <version>${kafka.clients.version}</version>
         </dependency>
 
         <!-- SQL Server JDBC -->
@@ -121,6 +140,12 @@
                     <source>${maven.compiler.source}</source>
                     <target>${maven.compiler.target}</target>
                 </configuration>
+            </plugin>
+            <!-- Required to run JUnit 5 tests. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.2.5</version>
             </plugin>
             <!-- Build a fat jar for flink run -->
             <plugin>

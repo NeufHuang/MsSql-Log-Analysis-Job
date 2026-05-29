@@ -29,9 +29,32 @@ source:
     jitterRatio: 0.2
 
 sink:
-  type: console              # console (kafka/jdbc planned)
+  type: console              # console | kafka
   console:
     pretty: false
+  # Kafka sink (DataStream.sinkTo, Flink 1.18 unified KafkaSink). Used when sink.type=kafka.
+  kafka:
+    bootstrapServers: "localhost:9092"
+    format: debezium-json    # debezium-json (only)
+    # Identity surfaced in the Debezium envelope's source.* block.
+    connectorName: mssql-log-sync
+    connectorVersion: "1.0.0"
+    databaseName: ""          # mirrors source.* db; empty = leave null
+    routing:
+      mode: per-table         # per-table | single
+      topic: mssql.cdc        # used when mode=single
+      topicPrefix: mssql      # used when mode=per-table -> {topicPrefix}.{schema}.{table}
+    delivery:
+      semantic: at-least-once # at-least-once | exactly-once
+      transactionalIdPrefix: mssql-log-sync   # required for exactly-once; must be unique per job
+      transactionTimeoutMs: 900000            # producer transaction.timeout.ms (exactly-once only)
+    key:
+      strategy: pk            # pk | table | none
+    # Extra raw producer properties (override defaults). Examples:
+    #   acks: "all"
+    #   compression.type: "snappy"
+    #   linger.ms: "20"
+    producerProps: {}
 
 flink:
   # Checkpoint controls how often FnDblogSource's lastLsn is persisted.

@@ -4,7 +4,9 @@ import com.neuf.mssqllogsync.meta.ColumnMeta;
 import com.neuf.mssqllogsync.meta.TableMeta;
 
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Extracts the primary-key value(s) from RowLog Contents 2 bytes.
@@ -34,6 +36,37 @@ public final class PkExtractor {
     private static final int VAR_HEADER_LEN = 8;
 
     private PkExtractor() {}
+
+    /**
+     * Convenience: build a PK column-name → value map from a decoded {@code Object[]} returned
+     * by {@link #extract(TableMeta, byte[])}. Returns null if either argument is invalid or
+     * the lengths do not match.
+     */
+    public static Map<String, Object> asMap(TableMeta meta, Object[] pkValues) {
+        if (pkValues == null || meta == null || !meta.hasPrimaryKey()) return null;
+        List<ColumnMeta> pkCols = meta.getPrimaryKeyColumns();
+        if (pkCols.size() != pkValues.length) return null;
+        Map<String, Object> m = new LinkedHashMap<>();
+        for (int i = 0; i < pkCols.size(); i++) {
+            m.put(pkCols.get(i).getName(), pkValues[i]);
+        }
+        return m;
+    }
+
+    /**
+     * Convenience: extract PK values directly from a decoded full row map (e.g. INSERT.after
+     * or DELETE.before) by looking up each PK column name. Returns null if any PK column is
+     * absent from the row.
+     */
+    public static Map<String, Object> fromRowMap(TableMeta meta, Map<String, Object> row) {
+        if (row == null || meta == null || !meta.hasPrimaryKey()) return null;
+        Map<String, Object> m = new LinkedHashMap<>();
+        for (ColumnMeta c : meta.getPrimaryKeyColumns()) {
+            if (!row.containsKey(c.getName())) return null;
+            m.put(c.getName(), row.get(c.getName()));
+        }
+        return m;
+    }
 
     /**
      * Extracts the primary-key column values from Contents 2 bytes.
