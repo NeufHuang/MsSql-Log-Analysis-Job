@@ -4,9 +4,12 @@ import com.neuf.mssqllogsync.config.SyncConfig;
 import com.neuf.mssqllogsync.event.ChangeEvent;
 import com.neuf.mssqllogsync.sink.serializer.ChangeEventSerializer;
 import com.neuf.mssqllogsync.sink.serializer.DebeziumJsonSerializer;
+import org.apache.flink.api.common.serialization.SerializationSchema;
 import org.apache.flink.connector.base.DeliveryGuarantee;
 import org.apache.flink.connector.kafka.sink.KafkaRecordSerializationSchema;
 import org.apache.flink.connector.kafka.sink.KafkaSink;
+import org.apache.flink.metrics.Counter;
+import org.apache.flink.metrics.MetricGroup;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.slf4j.Logger;
@@ -146,12 +149,24 @@ public final class KafkaSinkBuilder {
         private final TopicRouter router;
         private final String keyStrategy;
 
+        private transient Counter serializedRows;
+        private transient Counter serializeErrors;
+
         ChangeEventRecordSerializationSchema(ChangeEventSerializer serializer,
                                              TopicRouter router,
                                              String keyStrategy) {
             this.serializer = serializer;
             this.router = router;
             this.keyStrategy = keyStrategy == null ? "pk" : keyStrategy;
+        }
+
+        @Override
+        public void open(SerializationSchema.InitializationContext context,
+                         KafkaSinkContext sinkContext) {
+            MetricGroup g = context.getMetricGroup()
+                    .addGroup("mssql").addGroup("sink").addGroup("kafka");
+            this.serializedRows = g.counter("serializedRows");
+            this.serializeErrors = g.counter("serializeErrors");
         }
 
         @Override
@@ -162,9 +177,15 @@ public final class KafkaSinkBuilder {
                 String topic = router.topic(event);
                 byte[] key = serializeKey(event);
                 byte[] value = serializer.serializeValue(event);
+                if (serializedRows != null) {
+                    serializedRows.inc();
+                }
                 return new ProducerRecord<>(topic, null, event.getTs() > 0 ? event.getTs() : null,
                         key, value);
             } catch (Exception ex) {
+                if (serializeErrors != null) {
+                    serializeErrors.inc();
+                }
                 throw new RuntimeException(
                         "Failed to serialize ChangeEvent for Kafka (lsn=" + event.getLsn() + ")", ex);
             }
