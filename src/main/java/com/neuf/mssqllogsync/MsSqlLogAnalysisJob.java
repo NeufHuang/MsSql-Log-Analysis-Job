@@ -4,6 +4,7 @@ import com.neuf.mssqllogsync.config.ConfigLoader;
 import com.neuf.mssqllogsync.config.SyncConfig;
 import com.neuf.mssqllogsync.event.ChangeEvent;
 import com.neuf.mssqllogsync.sink.ConsolePrintSink;
+import com.neuf.mssqllogsync.sink.doris.DorisSinkBuilder;
 import com.neuf.mssqllogsync.sink.kafka.KafkaSinkBuilder;
 import com.neuf.mssqllogsync.source.EnrichOperator;
 import com.neuf.mssqllogsync.source.FnDblogSource;
@@ -188,6 +189,14 @@ public class MsSqlLogAnalysisJob {
                                 ? sinkCfg.getKafka().getRouting().getMode() : "per-table",
                         sinkCfg.getKafka().getDelivery() != null
                                 ? sinkCfg.getKafka().getDelivery().getSemantic() : "at-least-once");
+                return;
+            case "doris":
+                DorisSinkBuilder.attach(stream, sinkCfg.getDoris(), sinkParallelism);
+                LOG.info("Sink wired: doris (fenodes={}, table={}, enable2pc={}, enableDelete={})",
+                        sinkCfg.getDoris().getFenodes(),
+                        sinkCfg.getDoris().getTableIdentifier(),
+                        sinkCfg.getDoris().isEnable2pc(),
+                        sinkCfg.getDoris().isEnableDelete());
                 return;
             case "console":
                 stream.addSink(new ConsolePrintSink(sinkCfg.getConsole()))

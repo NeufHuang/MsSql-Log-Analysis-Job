@@ -1,0 +1,185 @@
+package com.neuf.mssqllogsync.sink.doris;
+
+import com.neuf.mssqllogsync.config.SyncConfig;
+import com.neuf.mssqllogsync.event.ChangeEvent;
+import com.neuf.mssqllogsync.sink.serializer.DebeziumJsonSerializer;
+import org.apache.doris.flink.cfg.DorisExecutionOptions;
+import org.apache.doris.flink.cfg.DorisOptions;
+import org.apache.doris.flink.cfg.DorisReadOptions;
+import org.apache.doris.flink.sink.DorisSink;
+import org.apache.doris.flink.sink.writer.serializer.JsonDebeziumSchemaSerializer;
+import org.apache.flink.api.common.functions.RichMapFunction;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.metrics.Counter;
+import org.apache.flink.metrics.MetricGroup;
+import org.apache.flink.streaming.api.datastream.DataStream;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.Properties;
+
+/**
+ * Build a Flink {@link DorisSink} for {@link ChangeEvent} from job configuration.
+ *
+ * <p>Integration path:
+ * <ol>
+ *   <li>Map {@code ChangeEvent} → Debezium JSON String via {@link DebeziumJsonSerializer}</li>
+ *   <li>Feed the JSON string into {@link DorisSink} with {@link JsonDebeziumSchemaSerializer}</li>
+ *   <li>The connector handles CDC semantics: INSERT→upsert, UPDATE→upsert, DELETE→delete sign</li>
+ * </ol>
+ *
+ * <p>Doris target table <b>MUST</b> use the Unique Key model for proper CDC upsert/delete behavior.
+ *
+ * <p>Sink-side metrics under {@code mssql.sink.doris}:
+ * <ul>
+ *   <li>{@code serializedRows} (Counter) — records successfully serialized to Debezium JSON</li>
+ *   <li>{@code serializeErrors} (Counter) — records that failed serialization (rare)</li>
+ * </ul>
+ */
+public final class DorisSinkBuilder {
+
+    private static final Logger LOG = LoggerFactory.getLogger(DorisSinkBuilder.class);
+
+    private DorisSinkBuilder() {}
+
+    /**
+     * Attach a Doris sink to the given stream. Internally:
+     * <ol>
+ *     <li>Maps ChangeEvent to Debezium JSON string</li>
+     *   <li>Sinks to Doris via Stream Load with JsonDebeziumSchemaSerializer</li>
+     * </ol>
+     *
+     * @param stream         source stream of ChangeEvents (typically keyed by table)
+     * @param cfg            Doris sink configuration
+     * @param sinkParallelism parallelism for both map and sink operators
+     */
+    public static void attach(DataStream<ChangeEvent> stream,
+                              SyncConfig.DorisSinkConfig cfg,
+                              int sinkParallelism) {
+        validate(cfg);
+
+        // Step 1: Map ChangeEvent → Debezium JSON String (with sink-side metrics)
+        DataStream<String> jsonStream = stream
+                .map(new DebeziumJsonMapFunction(
+                        cfg.getConnectorName(), cfg.getConnectorVersion(), cfg.getDatabaseName()))
+                .setParallelism(sinkParallelism)
+                .name("Doris-Debezium-Serialize")
+                .uid("doris-debezium-serialize");
+
+        // Step 2: Build DorisSink<String> with JsonDebeziumSchemaSerializer
+        DorisSink<String> dorisSink = buildSink(cfg);
+
+        jsonStream.sinkTo(dorisSink)
+                .setParallelism(sinkParallelism)
+                .name("Doris-Stream-Load-Sink")
+                .uid("doris-stream-load-sink");
+
+        LOG.info("DorisSink attached: fenodes={} table={} enable2pc={} enableDelete={} labelPrefix={}",
+                cfg.getFenodes(), cfg.getTableIdentifier(),
+                cfg.isEnable2pc(), cfg.isEnableDelete(), cfg.getLabelPrefix());
+    }
+
+    private static DorisSink<String> buildSink(SyncConfig.DorisSinkConfig cfg) {
+        DorisOptions dorisOptions = DorisOptions.builder()
+                .setFenodes(cfg.getFenodes())
+                .setTableIdentifier(cfg.getTableIdentifier())
+                .setUsername(cfg.getUsername())
+                .setPassword(cfg.getPassword())
+                .build();
+
+        Properties streamLoadProps = new Properties();
+        // Mandatory for JSON/Debezium format
+        streamLoadProps.setProperty("format", "json");
+        streamLoadProps.setProperty("read_json_by_line", "true");
+        // User-supplied properties override defaults
+        if (cfg.getStreamLoadProps() != null) {
+            for (Map.Entry<String, String> e : cfg.getStreamLoadProps().entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    streamLoadProps.setProperty(e.getKey(), e.getValue());
+                }
+            }
+        }
+
+        // Single-pass build: choose 2PC vs non-2PC based on config
+        DorisExecutionOptions.Builder execBuilder = DorisExecutionOptions.builder()
+                .setLabelPrefix(cfg.getLabelPrefix())
+                .setDeletable(cfg.isEnableDelete())
+                .setStreamLoadProp(streamLoadProps);
+        if (cfg.isEnable2pc()) {
+            execBuilder.enable2PC();
+        } else {
+            execBuilder.disable2PC();
+        }
+        DorisExecutionOptions executionOptions = execBuilder.build();
+
+        JsonDebeziumSchemaSerializer serializer = JsonDebeziumSchemaSerializer.builder()
+                .setDorisOptions(dorisOptions)
+                .build();
+
+        return DorisSink.<String>builder()
+                .setDorisReadOptions(DorisReadOptions.builder().build())
+                .setDorisExecutionOptions(executionOptions)
+                .setDorisOptions(dorisOptions)
+                .setSerializer(serializer)
+                .build();
+    }
+
+    private static void validate(SyncConfig.DorisSinkConfig cfg) {
+        if (cfg == null) {
+            throw new IllegalArgumentException("sink.doris config is required");
+        }
+        if (cfg.getFenodes() == null || cfg.getFenodes().isEmpty()) {
+            throw new IllegalArgumentException("sink.doris.fenodes is required");
+        }
+        if (cfg.getTableIdentifier() == null || cfg.getTableIdentifier().isEmpty()) {
+            throw new IllegalArgumentException("sink.doris.tableIdentifier is required (format: database.table)");
+        }
+    }
+
+    /**
+     * Serializes {@link ChangeEvent} to Debezium JSON String for downstream DorisSink.
+     * Uses {@link DebeziumJsonSerializer} parameterized with connector identity from
+     * config so that Doris consumers receive correct {@code source.db}/{@code source.connector}
+     * metadata. Exposes {@code mssql.sink.doris.serializedRows} and
+     * {@code mssql.sink.doris.serializeErrors} counters via Flink metrics.
+     */
+    static final class DebeziumJsonMapFunction extends RichMapFunction<ChangeEvent, String> {
+        private static final long serialVersionUID = 1L;
+
+        private final String connectorName;
+        private final String connectorVersion;
+        private final String databaseName;
+        private transient DebeziumJsonSerializer serializer;
+        private transient Counter serializedRows;
+        private transient Counter serializeErrors;
+
+        DebeziumJsonMapFunction(String connectorName, String connectorVersion, String databaseName) {
+            this.connectorName = connectorName;
+            this.connectorVersion = connectorVersion;
+            this.databaseName = databaseName;
+        }
+
+        @Override
+        public void open(Configuration parameters) {
+            this.serializer = new DebeziumJsonSerializer(connectorName, connectorVersion, databaseName);
+            MetricGroup g = getRuntimeContext().getMetricGroup()
+                    .addGroup("mssql").addGroup("sink").addGroup("doris");
+            this.serializedRows = g.counter("serializedRows");
+            this.serializeErrors = g.counter("serializeErrors");
+        }
+
+        @Override
+        public String map(ChangeEvent event) throws Exception {
+            try {
+                String json = new String(serializer.serializeValue(event), StandardCharsets.UTF_8);
+                serializedRows.inc();
+                return json;
+            } catch (Exception ex) {
+                serializeErrors.inc();
+                throw ex;
+            }
+        }
+    }
+}

@@ -153,10 +153,11 @@ public class SyncConfig implements Serializable {
     // ----------------------------------------------------------------------
     public static class SinkConfig implements Serializable {
         private static final long serialVersionUID = 1L;
-        /** Sink type identifier; "console" (default) or "kafka". */
+        /** Sink type identifier; "console" (default), "kafka", or "doris". */
         private String type = "console";
         private ConsoleSinkConfig console = new ConsoleSinkConfig();
         private KafkaSinkConfig kafka = new KafkaSinkConfig();
+        private DorisSinkConfig doris = new DorisSinkConfig();
 
         public String getType() { return type; }
         public void setType(String type) { this.type = type; }
@@ -166,6 +167,9 @@ public class SyncConfig implements Serializable {
 
         public KafkaSinkConfig getKafka() { return kafka; }
         public void setKafka(KafkaSinkConfig kafka) { this.kafka = kafka; }
+
+        public DorisSinkConfig getDoris() { return doris; }
+        public void setDoris(DorisSinkConfig doris) { this.doris = doris; }
     }
 
     public static class ConsoleSinkConfig implements Serializable {
@@ -267,6 +271,70 @@ public class SyncConfig implements Serializable {
 
         public String getStrategy() { return strategy; }
         public void setStrategy(String strategy) { this.strategy = strategy; }
+    }
+
+    /**
+     * Doris sink configuration. Uses flink-doris-connector's Stream Load with
+     * JsonDebeziumSchemaSerializer to consume our Debezium JSON envelope natively.
+     * Doris target table MUST be Unique Key model for CDC upsert/delete semantics.
+     */
+    public static class DorisSinkConfig implements Serializable {
+        private static final long serialVersionUID = 1L;
+        /** Doris FE http address(es), comma-separated. e.g. "fe1:8030,fe2:8030". */
+        private String fenodes = "127.0.0.1:8030";
+        /** Target table identifier: "database.table". For multi-table mode, set the database name only. */
+        private String tableIdentifier = "";
+        private String username = "root";
+        private String password = "";
+        /**
+         * Label prefix for Stream Load. Must be globally unique per job to ensure
+         * exactly-once semantics with 2PC. Default derives from connector identity.
+         */
+        private String labelPrefix = "mssql-log-sync";
+        /** Whether to enable two-phase commit for exactly-once. Default true. */
+        private boolean enable2pc = true;
+        /** Whether to enable delete via __DORIS_DELETE_SIGN__. Requires Unique Key model. */
+        private boolean enableDelete = true;
+        /** Optional Debezium connector identity surfaced inside source.* envelope (matches Kafka sink). */
+        private String connectorName = "mssql-log-sync";
+        private String connectorVersion = "1.0.0";
+        /** Reported under source.db; null = leave field null. */
+        private String databaseName;
+        /** Extra Stream Load properties (e.g. read_json_by_line, format). */
+        private Map<String, String> streamLoadProps = new LinkedHashMap<>();
+
+        public String getFenodes() { return fenodes; }
+        public void setFenodes(String fenodes) { this.fenodes = fenodes; }
+
+        public String getTableIdentifier() { return tableIdentifier; }
+        public void setTableIdentifier(String tableIdentifier) { this.tableIdentifier = tableIdentifier; }
+
+        public String getUsername() { return username; }
+        public void setUsername(String username) { this.username = username; }
+
+        public String getPassword() { return password; }
+        public void setPassword(String password) { this.password = password; }
+
+        public String getLabelPrefix() { return labelPrefix; }
+        public void setLabelPrefix(String labelPrefix) { this.labelPrefix = labelPrefix; }
+
+        public boolean isEnable2pc() { return enable2pc; }
+        public void setEnable2pc(boolean enable2pc) { this.enable2pc = enable2pc; }
+
+        public boolean isEnableDelete() { return enableDelete; }
+        public void setEnableDelete(boolean enableDelete) { this.enableDelete = enableDelete; }
+
+        public String getConnectorName() { return connectorName; }
+        public void setConnectorName(String connectorName) { this.connectorName = connectorName; }
+
+        public String getConnectorVersion() { return connectorVersion; }
+        public void setConnectorVersion(String connectorVersion) { this.connectorVersion = connectorVersion; }
+
+        public String getDatabaseName() { return databaseName; }
+        public void setDatabaseName(String databaseName) { this.databaseName = databaseName; }
+
+        public Map<String, String> getStreamLoadProps() { return streamLoadProps; }
+        public void setStreamLoadProps(Map<String, String> streamLoadProps) { this.streamLoadProps = streamLoadProps; }
     }
 
     // ----------------------------------------------------------------------

@@ -29,7 +29,7 @@ source:
     jitterRatio: 0.2
 
 sink:
-  type: console              # console | kafka
+  type: console              # console | kafka | doris
   console:
     pretty: false
   # Kafka sink (DataStream.sinkTo, Flink 1.18 unified KafkaSink). Used when sink.type=kafka.
@@ -55,6 +55,21 @@ sink:
     #   compression.type: "snappy"
     #   linger.ms: "20"
     producerProps: {}
+  # Doris sink (Stream Load via flink-doris-connector). Used when sink.type=doris.
+  # Target table MUST be Unique Key model for proper CDC upsert/delete semantics.
+  doris:
+    fenodes: "127.0.0.1:8030"          # Doris FE http address(es), comma-separated
+    tableIdentifier: "db.table"        # target table: "database.table"
+    username: "root"
+    password: ""
+    labelPrefix: mssql-log-sync        # Stream Load label prefix; must be unique per job
+    enable2pc: true                    # two-phase commit for exactly-once
+    enableDelete: true                 # enable CDC delete (requires Unique Key model)
+    # Extra Stream Load properties (override defaults). Built-in: format=json, read_json_by_line=true
+    # Examples:
+    #   columns: "col1,col2,col3"
+    #   max_filter_ratio: "0.1"
+    streamLoadProps: {}
 
 flink:
   # Checkpoint controls how often FnDblogSource's lastLsn is persisted.
