@@ -17,7 +17,7 @@ source:
     delete:
       mode: pk-only          # pk-only | full-row
     update:
-      mode: changed-only     # changed-only | full-image (full-image: v3 lazy-fetch, not yet implemented)
+      mode: changed-only     # changed-only | full-image (full-image triggers EnrichOperator lazy-fetch)
   # Per-call retry for transient JDBC failures (connection reset, login timeout, etc.).
   # Sits BELOW Flink's restart strategy: if all attempts fail the exception bubbles up
   # and Flink restarts the task per its restartStrategy.
@@ -37,6 +37,11 @@ flink:
   # Checkpoint controls how often FnDblogSource's lastLsn is persisted.
   checkpointIntervalMs: 10000
   parallelism: 1
+  # Multi-table parallelism. Source stays at 1 (fn_dblog is DB-wide), keyBy(schema.table)
+  # routes events to the configured number of EnrichOperator / Sink tasks. Per-table order
+  # is always preserved.
+  enrichParallelism: 1          # raise when full-image enrich is enabled and lazy-fetch is slow
+  sinkParallelism: 1            # raise when the sink (Kafka/JDBC) becomes the bottleneck
   # AT_LEAST_ONCE matches our poll-based source semantics; EXACTLY_ONCE is allowed but
   # gives no extra guarantee here (the source is not transactional).
   checkpointingMode: AT_LEAST_ONCE

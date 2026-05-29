@@ -180,6 +180,17 @@ public class SyncConfig implements Serializable {
         private int parallelism = 1;
 
         /**
+         * Parallelism of the EnrichOperator (lazy-fetch). Must be >= 1. Source stays at 1,
+         * keyBy(schema.table) fans events out to this many tasks. Tune to (#tables, JDBC pool).
+         */
+        private int enrichParallelism = 1;
+        /**
+         * Parallelism of the sink stage. keyBy(schema.table) before the sink preserves per-table
+         * ordering while allowing tables to be written in parallel.
+         */
+        private int sinkParallelism = 1;
+
+        /**
          * Checkpoint tuning. EXACTLY_ONCE is recommended for state recovery semantics,
          * but our source is at-least-once by nature (poll-based, no transactional read).
          * Default keeps current behaviour. Allowed: "AT_LEAST_ONCE" | "EXACTLY_ONCE".
@@ -219,6 +230,12 @@ public class SyncConfig implements Serializable {
 
         public int getParallelism() { return parallelism; }
         public void setParallelism(int parallelism) { this.parallelism = parallelism; }
+
+        public int getEnrichParallelism() { return enrichParallelism; }
+        public void setEnrichParallelism(int enrichParallelism) { this.enrichParallelism = enrichParallelism; }
+
+        public int getSinkParallelism() { return sinkParallelism; }
+        public void setSinkParallelism(int sinkParallelism) { this.sinkParallelism = sinkParallelism; }
 
         public String getCheckpointingMode() { return checkpointingMode; }
         public void setCheckpointingMode(String checkpointingMode) { this.checkpointingMode = checkpointingMode; }

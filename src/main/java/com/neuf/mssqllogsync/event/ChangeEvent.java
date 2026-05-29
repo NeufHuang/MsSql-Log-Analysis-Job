@@ -22,6 +22,11 @@ public class ChangeEvent implements Serializable {
     /** For UPDATE only: subset of columns that actually changed, with old/new values. */
     private Map<String, ColumnChange> changedColumns;
     private Map<String, Object> raw;
+    /**
+     * Primary-key values carried with a partial UPDATE event so the downstream EnrichOperator
+     * can fetch the current row image. Non-null only on events that still need enrichment.
+     */
+    private Object[] pkValuesForEnrich;
 
     public ChangeEvent() {}
 
@@ -102,6 +107,33 @@ public class ChangeEvent implements Serializable {
         return e;
     }
 
+    /**
+     * Build a partial UPDATE event that still needs enrichment downstream. The EnrichOperator
+     * will pick this up, call RowFetcher with {@code pkValues}, then emit a {@link #updateFull}
+     * event (overlaying {@code changed.before} values to reconstruct before-image).
+     *
+     * @param changed       decoded column-level changes from LOP_MODIFY_ROW (may be null/empty
+     *                      for LOP_MODIFY_COLUMNS, in which case before-image will be null)
+     * @param raw           original raw payload for fallback output if enrichment fails
+     * @param pkValues      PK values extracted from Contents 2, in column_id order
+     */
+    public static ChangeEvent updateNeedsEnrich(String schema, String table, String lsn, String tranId,
+                                                Map<String, ColumnChange> changed,
+                                                Map<String, Object> raw,
+                                                Object[] pkValues) {
+        ChangeEvent e = new ChangeEvent();
+        e.op = OpType.UPDATE;
+        e.schema = schema;
+        e.table = table;
+        e.lsn = lsn;
+        e.tranId = tranId;
+        e.ts = System.currentTimeMillis();
+        e.changedColumns = changed;
+        e.raw = raw;
+        e.pkValuesForEnrich = pkValues;
+        return e;
+    }
+
     /** Helper to build an ordered field map. */
     public static Map<String, Object> newRow() {
         return new LinkedHashMap<>();
@@ -127,6 +159,12 @@ public class ChangeEvent implements Serializable {
     public void setRaw(Map<String, Object> raw) { this.raw = raw; }
     public Map<String, ColumnChange> getChangedColumns() { return changedColumns; }
     public void setChangedColumns(Map<String, ColumnChange> changedColumns) { this.changedColumns = changedColumns; }
+    public Object[] getPkValuesForEnrich() { return pkValuesForEnrich; }
+    public void setPkValuesForEnrich(Object[] pkValuesForEnrich) { this.pkValuesForEnrich = pkValuesForEnrich; }
+    /** True if this event was emitted by Source as a partial UPDATE awaiting enrichment. */
+    public boolean needsEnrich() {
+        return op == OpType.UPDATE && pkValuesForEnrich != null && after == null;
+    }
 
     /** Old/new pair for a single changed column. */
     public static class ColumnChange implements Serializable {

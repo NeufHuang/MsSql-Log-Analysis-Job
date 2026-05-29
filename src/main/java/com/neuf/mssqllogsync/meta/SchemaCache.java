@@ -30,6 +30,12 @@ public class SchemaCache implements Serializable {
         return byPartition.get(id);
     }
 
+    /** Lookup by "schema.table"; useful for keyBy(table)-routed downstream operators. */
+    public TableMeta findByFullName(String schema, String table) {
+        if (schema == null || table == null) return null;
+        return byFullName.get(schema + "." + table);
+    }
+
     public Collection<TableMeta> all() {
         return Collections.unmodifiableCollection(byAllocUnit.values());
     }

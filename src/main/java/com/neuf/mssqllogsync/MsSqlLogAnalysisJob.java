@@ -4,6 +4,7 @@ import com.neuf.mssqllogsync.config.ConfigLoader;
 import com.neuf.mssqllogsync.config.SyncConfig;
 import com.neuf.mssqllogsync.event.ChangeEvent;
 import com.neuf.mssqllogsync.sink.ConsolePrintSink;
+import com.neuf.mssqllogsync.source.EnrichOperator;
 import com.neuf.mssqllogsync.source.FnDblogSource;
 import org.apache.flink.api.common.restartstrategy.RestartStrategies;
 import org.apache.flink.api.common.time.Time;
@@ -73,14 +74,30 @@ public class MsSqlLogAnalysisJob {
                 .name("MSSQL-fn_dblog-Source")
                 .uid("mssql-fn-dblog-source");
 
+        int enrichParallelism = Math.max(1, fc.getEnrichParallelism());
+        DataStream<ChangeEvent> enriched = source
+                .keyBy(MsSqlLogAnalysisJob::tableKey)
+                .flatMap(new EnrichOperator(config))
+                .setParallelism(enrichParallelism)
+                .name("Enrich-LazyFetch")
+                .uid("enrich-lazy-fetch");
+
+        int sinkParallelism = Math.max(1, fc.getSinkParallelism());
         RichSinkFunction<ChangeEvent> sink = buildSink(config.getSink());
-        source.addSink(sink)
-                .setParallelism(1)
+        enriched.keyBy(MsSqlLogAnalysisJob::tableKey)
+                .addSink(sink)
+                .setParallelism(sinkParallelism)
                 .name("Console-Print-Sink")
                 .uid("console-print-sink");
 
-        LOG.info("Submitting Flink job: MSSQL Log Analysis v3 (sink={})", config.getSink().getType());
+        LOG.info("Submitting Flink job: MSSQL Log Analysis v3 (sink={} enrichParallelism={} sinkParallelism={})",
+                config.getSink().getType(), enrichParallelism, sinkParallelism);
         env.execute("mssql-log-analysis-job-v3");
+    }
+
+    /** Routing key for keyBy: "schema.table". Keeps per-table ordering across fan-out. */
+    private static String tableKey(ChangeEvent e) {
+        return e.getSchema() + "." + e.getTable();
     }
 
     /**
