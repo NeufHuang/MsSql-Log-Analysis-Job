@@ -73,9 +73,14 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         if (context.isRestored()) {
             for (String s : lsnState.get()) {
                 if (s != null && !s.isEmpty()) {
-                    lastLsn = LsnCursor.of(s);
-                    LOG.info("Restored lastLsn from checkpoint: {}", lastLsn);
+                    LsnCursor candidate = LsnCursor.of(s);
+                    if (lastLsn == null || candidate.compareTo(lastLsn) < 0) {
+                        lastLsn = candidate;
+                    }
                 }
+            }
+            if (lastLsn != null) {
+                LOG.info("Restored lastLsn from checkpoint (minimum of {} entries): {}", lsnState.get(), lastLsn);
             }
         }
     }
@@ -116,15 +121,39 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
 
     /** Translate string-mode config into hot-path booleans and warn on unimplemented modes. */
     private void resolveOutputModes() {
-        String deleteMode = config.getSource().getOutput().getDelete().getMode();
+        String deleteMode = null;
+        String updateMode = null;
+
+        var source = config == null ? null : config.getSource();
+        var output = source == null ? null : source.getOutput();
+        var deleteCfg = output == null ? null : output.getDelete();
+        var updateCfg = output == null ? null : output.getUpdate();
+
+        if (deleteCfg != null) {
+            deleteMode = deleteCfg.getMode();
+        }
+        if (updateCfg != null) {
+            updateMode = updateCfg.getMode();
+        }
+
+        if (output == null) {
+            LOG.error("source.output config is null; using safe defaults (delete=pk-only, update=changed-only)");
+        } else {
+            if (deleteCfg == null) {
+                LOG.error("source.output.delete config is null; defaulting to pk-only");
+            }
+            if (updateCfg == null) {
+                LOG.error("source.output.update config is null; defaulting to changed-only");
+            }
+        }
+
         deletePkOnly = !"full-row".equalsIgnoreCase(deleteMode);
-        if (!"pk-only".equalsIgnoreCase(deleteMode) && !"full-row".equalsIgnoreCase(deleteMode)) {
+        if (deleteMode != null && !"pk-only".equalsIgnoreCase(deleteMode) && !"full-row".equalsIgnoreCase(deleteMode)) {
             LOG.warn("Unknown source.output.delete.mode='{}'; falling back to pk-only", deleteMode);
             deletePkOnly = true;
         }
-        String updateMode = config.getSource().getOutput().getUpdate().getMode();
         updateFullImageRequested = "full-image".equalsIgnoreCase(updateMode);
-        if (!updateFullImageRequested && !"changed-only".equalsIgnoreCase(updateMode)) {
+        if (updateMode != null && !updateFullImageRequested && !"changed-only".equalsIgnoreCase(updateMode)) {
             LOG.warn("Unknown source.output.update.mode='{}'; falling back to changed-only", updateMode);
         }
         LOG.info("Output modes resolved: delete={} update={}",
@@ -183,7 +212,9 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
             for (FnDblogJdbcReader.LogRow row : batch) {
                 TableMeta meta = schemaCache.findByAllocUnit(row.allocUnitId);
                 if (meta == null) {
-                    // shouldn't happen because the SQL filters by allocUnit, but be safe
+                    synchronized (lock) {
+                        lastLsn = LsnCursor.ofTrusted(row.currentLsn);
+                    }
                     continue;
                 }
                 ChangeEvent event = toEvent(meta, row);
@@ -206,6 +237,10 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     }
 
     private void recordMetric(FnDblogJdbcReader.LogRow row, ChangeEvent event) {
+        if (row.operation == null) {
+            LOG.warn("Null operation at lsn={}; skipping metric recording", row.currentLsn);
+            return;
+        }
         switch (row.operation) {
             case "LOP_INSERT_ROWS":
                 if (insertCounter != null) insertCounter.inc();
@@ -235,6 +270,10 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     }
 
     private ChangeEvent toEvent(TableMeta meta, FnDblogJdbcReader.LogRow row) {
+        if (row.operation == null) {
+            LOG.warn("Null operation at lsn={}; cannot decode event", row.currentLsn);
+            return null;
+        }
         switch (row.operation) {
             case "LOP_INSERT_ROWS": {
                 Map<String, Object> after = RowDecoder.decode(meta, row.rowLogContents0);
@@ -327,6 +366,9 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 e.setPrimaryKey(PkExtractor.asMap(meta, pk));
                 return e;
             }
+            LOG.debug("PkExtractor returned null for {} at lsn={}; emitting partial fallback",
+                    meta.fullName(), row.currentLsn);
+            if (undecodableCounter != null) undecodableCounter.inc();
         }
 
         Map<String, Object> pkMap = meta.hasPrimaryKey()

@@ -158,6 +158,12 @@ public class JdbcRowFetcher implements RowFetcher {
 
     private static void bindPkParams(PreparedStatement ps, TableMeta meta, Object[] pkValues) throws SQLException {
         List<ColumnMeta> pkCols = meta.getPrimaryKeyColumns();
+        if (pkValues.length != pkCols.size()) {
+            LOG.warn("PK value count mismatch: got {} value(s), expected {} PK column(s) for table {}",
+                     pkValues.length, pkCols.size(), meta.fullName());
+            throw new IllegalArgumentException(
+                "PK value count mismatch: " + pkValues.length + " values for " + pkCols.size() + " PK columns");
+        }
         for (int i = 0; i < pkCols.size(); i++) {
             ps.setObject(i + 1, pkValues[i]);
         }

@@ -35,7 +35,7 @@ public final class TypeCodec {
             return "<unsupported:" + col.getUnsupportedReason() + ">";
         }
         if (len == 0 && (col.getTypeName().equals("varchar") || col.getTypeName().equals("nvarchar")
-                || col.getTypeName().equals("varbinary") || col.getTypeName().equals("sysname"))) {
+                || col.getTypeName().equals("sysname"))) {
             return ""; // zero-length variable value
         }
         switch (col.getTypeName()) {
@@ -56,7 +56,7 @@ public final class TypeCodec {
                 return new BigDecimal(combined).movePointLeft(4);
             }
             case "smalldatetime": {
-                int days    = (int) (short) HexUtil.readU16LE(buf, off);
+                int days    = HexUtil.readU16LE(buf, off);
                 int minutes = HexUtil.readU16LE(buf, off + 2);
                 LocalDateTime dt = LocalDate.of(1900, 1, 1).plusDays(days)
                         .atStartOfDay().plusMinutes(minutes);
@@ -65,7 +65,7 @@ public final class TypeCodec {
             case "datetime": {
                 int days  = HexUtil.readI32LE(buf, off);
                 long ticks = ((long) HexUtil.readI32LE(buf, off + 4)) & 0xFFFFFFFFL;
-                long nanos = ticks * 10_000_000L / 3; // 1/300 second per tick = 10/3 ms
+                long nanos = (ticks * 10_000_000L + 1) / 3;
                 LocalDateTime dt = LocalDate.of(1900, 1, 1).plusDays(days)
                         .atStartOfDay().plusNanos(nanos);
                 return dt.toString();
@@ -150,8 +150,9 @@ public final class TypeCodec {
         }
         long multiplier = 1L;
         for (int i = scale; i < 9; i++) multiplier *= 10;
-        long nanos = ticks * multiplier;
-        return LocalTime.ofNanoOfDay(Math.min(nanos, 86_399_999_999_999L));
+        BigInteger nanosBI = BigInteger.valueOf(ticks).multiply(BigInteger.valueOf(multiplier));
+        long nanos = nanosBI.min(BigInteger.valueOf(86_399_999_999_999L)).longValueExact();
+        return LocalTime.ofNanoOfDay(nanos);
     }
 
     private static int timeLen(int scale) {

@@ -7,7 +7,7 @@ import org.apache.doris.flink.cfg.DorisExecutionOptions;
 import org.apache.doris.flink.cfg.DorisOptions;
 import org.apache.doris.flink.cfg.DorisReadOptions;
 import org.apache.doris.flink.sink.DorisSink;
-import org.apache.doris.flink.sink.writer.serializer.JsonDebeziumSchemaSerializer;
+import org.apache.doris.flink.sink.writer.serializer.DorisRecordSerializer;
 import org.apache.flink.api.common.functions.RichMapFunction;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.metrics.Counter;
@@ -25,8 +25,10 @@ import java.util.Properties;
  *
  * <p>Integration path:
  * <ol>
- *   <li>Map {@code ChangeEvent} → Debezium JSON String via {@link DebeziumJsonSerializer}</li>
- *   <li>Feed the JSON string into {@link DorisSink} with {@link JsonDebeziumSchemaSerializer}</li>
+ *   <li>Route {@link ChangeEvent} directly into {@link DorisSink} via
+ *       {@link ChangeEventDorisSerializer}</li>
+ *   <li>The serializer derives op/sign/delete routing from {@code ChangeEvent.getOp()}
+ *       <b>before</b> serialization, eliminating the double-parsing contract risk.</li>
  *   <li>The connector handles CDC semantics: INSERT→upsert, UPDATE→upsert, DELETE→delete sign</li>
  * </ol>
  *
@@ -34,7 +36,7 @@ import java.util.Properties;
  *
  * <p>Sink-side metrics under {@code mssql.sink.doris}:
  * <ul>
- *   <li>{@code serializedRows} (Counter) — records successfully serialized to Debezium JSON</li>
+ *   <li>{@code serializedRows} (Counter) — records successfully serialized to Doris</li>
  *   <li>{@code serializeErrors} (Counter) — records that failed serialization (rare)</li>
  * </ul>
  */
@@ -47,8 +49,8 @@ public final class DorisSinkBuilder {
     /**
      * Attach a Doris sink to the given stream. Internally:
      * <ol>
- *     <li>Maps ChangeEvent to Debezium JSON string</li>
-     *   <li>Sinks to Doris via Stream Load with JsonDebeziumSchemaSerializer</li>
+     *   <li>Counts events via {@link MetricsMapFunction}</li>
+     *   <li>Sinks to Doris via Stream Load with {@link ChangeEventDorisSerializer}</li>
      * </ol>
      *
      * @param stream         source stream of ChangeEvents (typically keyed by table)
@@ -60,18 +62,17 @@ public final class DorisSinkBuilder {
                               int sinkParallelism) {
         validate(cfg);
 
-        // Step 1: Map ChangeEvent → Debezium JSON String (with sink-side metrics)
-        DataStream<String> jsonStream = stream
-                .map(new DebeziumJsonMapFunction(
-                        cfg.getConnectorName(), cfg.getConnectorVersion(), cfg.getDatabaseName()))
+        // Step 1: Lightweight metrics wrapper (preserves counters from legacy flow)
+        DataStream<ChangeEvent> meteredStream = stream
+                .map(new MetricsMapFunction())
                 .setParallelism(sinkParallelism)
-                .name("Doris-Debezium-Serialize")
-                .uid("doris-debezium-serialize");
+                .name("Doris-Sink-Metrics")
+                .uid("doris-sink-metrics");
 
-        // Step 2: Build DorisSink<String> with JsonDebeziumSchemaSerializer
-        DorisSink<String> dorisSink = buildSink(cfg);
+        // Step 2: Build DorisSink<ChangeEvent> with ChangeEventDorisSerializer
+        DorisSink<ChangeEvent> dorisSink = buildSink(cfg);
 
-        jsonStream.sinkTo(dorisSink)
+        meteredStream.sinkTo(dorisSink)
                 .setParallelism(sinkParallelism)
                 .name("Doris-Stream-Load-Sink")
                 .uid("doris-stream-load-sink");
@@ -81,7 +82,7 @@ public final class DorisSinkBuilder {
                 cfg.isEnable2pc(), cfg.isEnableDelete(), cfg.getLabelPrefix());
     }
 
-    private static DorisSink<String> buildSink(SyncConfig.DorisSinkConfig cfg) {
+    private static DorisSink<ChangeEvent> buildSink(SyncConfig.DorisSinkConfig cfg) {
         DorisOptions dorisOptions = DorisOptions.builder()
                 .setFenodes(cfg.getFenodes())
                 .setTableIdentifier(cfg.getTableIdentifier())
@@ -90,7 +91,7 @@ public final class DorisSinkBuilder {
                 .build();
 
         Properties streamLoadProps = new Properties();
-        // Mandatory for JSON/Debezium format
+        // Mandatory for JSON format
         streamLoadProps.setProperty("format", "json");
         streamLoadProps.setProperty("read_json_by_line", "true");
         // User-supplied properties override defaults
@@ -114,11 +115,12 @@ public final class DorisSinkBuilder {
         }
         DorisExecutionOptions executionOptions = execBuilder.build();
 
-        JsonDebeziumSchemaSerializer serializer = JsonDebeziumSchemaSerializer.builder()
-                .setDorisOptions(dorisOptions)
-                .build();
+        // Use our own serializer that derives routing from ChangeEvent directly
+        // instead of JsonDebeziumSchemaSerializer which re-parses a JSON string.
+        DorisRecordSerializer<ChangeEvent> serializer =
+                new ChangeEventDorisSerializer(dorisOptions);
 
-        return DorisSink.<String>builder()
+        return DorisSink.<ChangeEvent>builder()
                 .setDorisReadOptions(DorisReadOptions.builder().build())
                 .setDorisExecutionOptions(executionOptions)
                 .setDorisOptions(dorisOptions)
@@ -134,7 +136,53 @@ public final class DorisSinkBuilder {
             throw new IllegalArgumentException("sink.doris.fenodes is required");
         }
         if (cfg.getTableIdentifier() == null || cfg.getTableIdentifier().isEmpty()) {
-            throw new IllegalArgumentException("sink.doris.tableIdentifier is required (format: database.table)");
+            throw new IllegalArgumentException(
+                    "sink.doris.tableIdentifier is required (format: database.table)");
+        }
+        // BUG 2: validate username, password, and labelPrefix — missing checks
+        // cause remote NPE / runtime failures.
+        if (cfg.getUsername() == null || cfg.getUsername().isEmpty()) {
+            throw new IllegalArgumentException("sink.doris.username is required");
+        }
+        if (cfg.getPassword() == null || cfg.getPassword().isEmpty()) {
+            throw new IllegalArgumentException("sink.doris.password is required");
+        }
+        if (cfg.getLabelPrefix() == null || cfg.getLabelPrefix().isEmpty()) {
+            throw new IllegalArgumentException("sink.doris.labelPrefix is required");
+        }
+    }
+
+    /**
+     * Lightweight pass-through map function that tracks {@code serializedRows} and
+     * {@code serializeErrors} counters under {@code mssql.sink.doris}. Preserves the
+     * metrics contract from the legacy {@link DebeziumJsonMapFunction} while allowing
+     * the actual serialization logic to live in {@link ChangeEventDorisSerializer}.
+     */
+    static final class MetricsMapFunction extends RichMapFunction<ChangeEvent, ChangeEvent> {
+        private static final long serialVersionUID = 1L;
+
+        private transient Counter serializedRows;
+        private transient Counter serializeErrors;
+
+        @Override
+        public void open(Configuration parameters) {
+            MetricGroup g = getRuntimeContext().getMetricGroup()
+                    .addGroup("mssql").addGroup("sink").addGroup("doris");
+            this.serializedRows = g.counter("serializedRows");
+            this.serializeErrors = g.counter("serializeErrors");
+        }
+
+        @Override
+        public ChangeEvent map(ChangeEvent event) throws Exception {
+            try {
+                // No actual serialization here — just counting.
+                // Serialization happens downstream in ChangeEventDorisSerializer.
+                serializedRows.inc();
+                return event;
+            } catch (Exception ex) {
+                serializeErrors.inc();
+                throw ex;
+            }
         }
     }
 
@@ -144,7 +192,13 @@ public final class DorisSinkBuilder {
      * config so that Doris consumers receive correct {@code source.db}/{@code source.connector}
      * metadata. Exposes {@code mssql.sink.doris.serializedRows} and
      * {@code mssql.sink.doris.serializeErrors} counters via Flink metrics.
+     *
+     * @deprecated Replaced by {@link ChangeEventDorisSerializer} which derives routing
+     *             from {@link ChangeEvent#getOp()} directly rather than re-parsing JSON.
+     *             This class is retained only for reference / rollback; new code should
+     *             use {@link MetricsMapFunction} + {@link ChangeEventDorisSerializer}.
      */
+    @Deprecated
     static final class DebeziumJsonMapFunction extends RichMapFunction<ChangeEvent, String> {
         private static final long serialVersionUID = 1L;
 

@@ -93,6 +93,14 @@ public class EnrichOperator extends RichFlatMapFunction<ChangeEvent, ChangeEvent
         }
 
         Object[] pk = event.getPkValuesForEnrich();
+
+        if (pk == null || pk.length == 0) {
+            LOG.warn("EnrichOperator: null or empty PK values for {}.{} (lsn={}); passing through partial event",
+                    event.getSchema(), event.getTable(), event.getLsn());
+            if (enrichFailCounter != null) enrichFailCounter.inc();
+            out.collect(downgrade(event));
+            return;
+        }
         Map<String, Object> afterImage;
         try {
             afterImage = rowFetcher.fetchRow(meta, pk);

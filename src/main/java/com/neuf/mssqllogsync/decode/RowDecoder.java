@@ -46,16 +46,13 @@ public final class RowDecoder {
         }
         int tagA = row[0] & 0xFF;
         int recordType = (tagA & TAG_A_TYPE_MASK) >>> 1;
-        // 0 = primary, 5 = forwarding stub, 7 = ghost (still has primary layout)
-        if (recordType != 0 && recordType != 7) {
+        // 0 = primary, 6 = ghost data, 7 = ghost version (all have primary FixedVar layout)
+        if (recordType != 0 && recordType != 6 && recordType != 7) {
             LOG.warn("Skip non-primary record (type={}) for table {}", recordType, meta.fullName());
             return null;
         }
-        // CD record sets bit 6 (0x40). We do not support compression in v1.
-        if ((tagA & 0x40) != 0) {
-            LOG.warn("Skip compressed (CD) record for table {} - v1 limitation", meta.fullName());
-            return null;
-        }
+        // Bit 6 (0x40) is the versioning-info flag (RCSI/snapshot isolation) - NOT compression.
+        // CD/compressed records are identified via type field bits, not bit 6.
 
         boolean hasVar       = (tagA & TAG_A_VARIABLE_COLS) != 0;
         boolean hasNullBmp   = (tagA & TAG_A_NULL_BITMAP) != 0;
@@ -74,10 +71,11 @@ public final class RowDecoder {
             return null;
         }
         int ncol = HexUtil.readU16LE(row, ncolOff);
+        int effectiveCols = ncol;
         if (ncol != meta.getColumnCount()) {
-            // Heap may carry physical column drift after ALTER. v1 logs and continues with min.
             LOG.warn("NCol mismatch: row has {} cols but meta has {} for table {}",
                     ncol, meta.getColumnCount(), meta.fullName());
+            effectiveCols = Math.min(ncol, meta.getColumnCount());
         }
         int nullBmpLen = hasNullBmp ? ((ncol + 7) >>> 3) : 0;
         int nullBmpOff = ncolOff + 2;
@@ -104,24 +102,30 @@ public final class RowDecoder {
                 return null;
             }
             for (int i = 0; i < varCount; i++) {
-                int v = HexUtil.readU16LE(row, arrOff + 2 * i);
-                // strip the high "complex column" flag bit; rows containing complex columns
-                // (row-overflow, replica) are skipped below by length check
-                varEndOffsets[i] = v & 0x7FFF;
+                varEndOffsets[i] = HexUtil.readU16LE(row, arrOff + 2 * i);
             }
             varDataStart = arrOff + 2 * varCount;
         }
 
         Map<String, Object> out = ChangeEvent.newRow();
+        int maxNullBit = nullBmpLen * 8;
 
+        int physIdx = 0;
         for (ColumnMeta col : meta.getColumnsPhysical()) {
+            if (physIdx >= effectiveCols) {
+                out.put(col.getName(), null);
+                physIdx++;
+                continue;
+            }
             if (!col.isSupported()) {
                 out.put(col.getName(), "<skip:" + col.getUnsupportedReason() + ">");
+                physIdx++;
                 continue;
             }
             int bitPos = col.getNullBitPosition();
-            if (hasNullBmp && nullBmpLen > 0 && HexUtil.bitSet(nullBmp, bitPos)) {
+            if (hasNullBmp && nullBmpLen > 0 && bitPos < maxNullBit && HexUtil.bitSet(nullBmp, bitPos)) {
                 out.put(col.getName(), null);
+                physIdx++;
                 continue;
             }
             try {
@@ -131,21 +135,36 @@ public final class RowDecoder {
                     if (off + len > fixedDataOff + fixedDataLen) {
                         LOG.warn("Column {} extends past fixed area in table {}", col.getName(), meta.fullName());
                         out.put(col.getName(), null);
+                        physIdx++;
                         continue;
                     }
                     out.put(col.getName(), TypeCodec.decode(col, row, off, len));
                 } else {
+                    if (varEndOffsets.length == 0) {
+                        out.put(col.getName(), null);
+                        physIdx++;
+                        continue;
+                    }
                     int vi = col.getVarIndex();
                     if (vi >= varCount) {
-                        // Var column absent (NULL-equivalent for trailing optional cols)
                         out.put(col.getName(), null);
+                        physIdx++;
+                        continue;
+                    }
+                    int rawEnd = varEndOffsets[vi];
+                    if ((rawEnd & 0x8000) != 0 || rawEnd > row.length) {
+                        LOG.warn("Complex column (row-overflow/LOB) {} in table {} - cannot inline-decode",
+                                col.getName(), meta.fullName());
+                        out.put(col.getName(), "<decode-error:complex-column>");
+                        physIdx++;
                         continue;
                     }
                     int start = (vi == 0) ? varDataStart : varEndOffsets[vi - 1];
-                    int end   = varEndOffsets[vi];
+                    int end   = rawEnd;
                     if (end > row.length || start > end) {
                         LOG.warn("Bad var bounds [{},{}) for col {} in {}", start, end, col.getName(), meta.fullName());
                         out.put(col.getName(), null);
+                        physIdx++;
                         continue;
                     }
                     out.put(col.getName(), TypeCodec.decode(col, row, start, end - start));
@@ -154,6 +173,7 @@ public final class RowDecoder {
                 LOG.warn("Decode column {} of table {} failed: {}", col.getName(), meta.fullName(), ex.toString());
                 out.put(col.getName(), "<decode-error>");
             }
+            physIdx++;
         }
         return out;
     }

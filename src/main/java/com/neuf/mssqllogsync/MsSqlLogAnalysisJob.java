@@ -47,10 +47,11 @@ public class MsSqlLogAnalysisJob {
         SyncConfig config = ConfigLoader.load(configPath);
 
         Configuration flinkCfg = new Configuration();
-        // When running through `mvn exec:java` the application classes already live on
-        // the system classloader, so we need parent-first resolution to avoid
-        // ClassNotFoundException on Flink core classes inside the MiniCluster.
-        flinkCfg.setString("classloader.resolve-order", "parent-first");
+        // parent-first is needed for `mvn exec:java` / MiniCluster (application classes on system classloader).
+        // Under real `flink run`, child-first is the correct default. Gate via system property.
+        if (Boolean.getBoolean("mssql.log.sync.parentFirst")) {
+            flinkCfg.setString("classloader.resolve-order", "parent-first");
+        }
         // Pass savepoint default dir via Flink config so `flink savepoint <jobId>`
         // (without a target arg) lands in the configured location.
         SyncConfig.FlinkConfig fc = config.getFlink();

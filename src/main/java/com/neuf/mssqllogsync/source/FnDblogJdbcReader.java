@@ -51,6 +51,9 @@ public class FnDblogJdbcReader implements AutoCloseable {
     }
 
     private static String buildQuery(Collection<Long> allocUnitIds) {
+        if (allocUnitIds == null || allocUnitIds.isEmpty()) {
+            throw new IllegalArgumentException("At least one AllocationUnitId is required to build the fn_dblog query; check schema cache or table whitelist");
+        }
         StringBuilder in = new StringBuilder();
         boolean first = true;
         for (Long id : allocUnitIds) {

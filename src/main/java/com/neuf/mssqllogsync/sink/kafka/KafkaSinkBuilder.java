@@ -121,8 +121,11 @@ public final class KafkaSinkBuilder {
         // Allow the long Kafka transaction window required by Flink 2PC.
         if (cfg.getDelivery() != null
                 && "exactly-once".equalsIgnoreCase(cfg.getDelivery().getSemantic())) {
-            p.setProperty(ProducerConfig.TRANSACTION_TIMEOUT_CONFIG,
-                    String.valueOf(cfg.getDelivery().getTransactionTimeoutMs()));
+            long timeoutMs = cfg.getDelivery().getTransactionTimeoutMs();
+            if (timeoutMs > 0) {
+                p.setProperty(ProducerConfig.TRANSACTION_TIMEOUT_CONFIG,
+                        String.valueOf(timeoutMs));
+            }
         }
 
         // User-supplied properties override defaults.
@@ -175,6 +178,13 @@ public final class KafkaSinkBuilder {
                                                         Long timestamp) {
             try {
                 String topic = router.topic(event);
+                if (topic == null || topic.isEmpty()) {
+                    if (serializeErrors != null) {
+                        serializeErrors.inc();
+                    }
+                    throw new RuntimeException(
+                            "Topic routing returned null/empty for event (lsn=" + event.getLsn() + ")");
+                }
                 byte[] key = serializeKey(event);
                 byte[] value = serializer.serializeValue(event);
                 if (serializedRows != null) {
