@@ -53,9 +53,11 @@
 | Docker savepoint/回滚矩阵 | 整事务回滚、savepoint 回滚、多事务交错、提交过滤 | 见「Docker 验证」 |
 | Docker 类型矩阵 | money/datetime/smalldatetime/datetime2/bit NULL/binary 等 | 见「Docker 验证」 |
 | Docker DDL 矩阵 | ADD/DROP/ALTER COLUMN、索引构建 | 见「Docker 验证」 |
-| 单元测试 | 41→49 例，decode/type/tracker/enrich/serializer/config/schemaSync | `mvn test` 全绿 |
+| 单元测试 | 50 例，decode/type/tracker/enrich/serializer/config/schemaSync | `mvn test` 全绿 |
 
 > 历史多轮 SQL Server 实测（baseId 616160/717170/818180/939390/949490/969690 等）的证据原始日志在 gitignored `tmp/test-output/` 下；持久化的可读结论已并入本文档。
+>
+> 2026-08-12 Docker 实测（SQL Server 2019 CU32，`~/mssql/docker-compose.yml`）：savepoint 回滚（事务 0000:0000033e 仅发已提交 616160/616162）、整事务回滚（0000:00000341 抑制 616163）、DDL ADD COLUMN 历史记录宽容解码、类型矩阵（money/datetime/smalldatetime/datetime2(7)/offset/bit NULL）、nchar/nvarchar 中文 UTF-16LE 全部验证通过。
 
 ## 设计要点
 

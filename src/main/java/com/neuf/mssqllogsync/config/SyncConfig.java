@@ -169,9 +169,9 @@ public class SyncConfig implements Serializable {
     public static class UpdateOutputConfig implements Serializable {
         private static final long serialVersionUID = 1L;
         /**
-         * "changed-only" (default, current v2.1 semantics) or "full-image".
-         * "full-image" requires source-side enrich which is on the v3 roadmap;
-         * setting it today logs a warning and falls back to "changed-only".
+         * "changed-only" (default) or "full-image". "full-image" routes partial
+         * UPDATEs through {@code EnrichOperator} lazy-fetch to produce full
+         * before/after row images (v3, implemented).
          */
         private String mode = "changed-only";
         /**

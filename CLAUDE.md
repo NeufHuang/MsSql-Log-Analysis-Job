@@ -44,42 +44,51 @@ Use the local Java/Maven toolchain available on this machine when present:
 ```bash
 export JAVA_HOME=/home/neuf/openjdk-11
 export PATH=/home/neuf/maven/bin:$JAVA_HOME/bin:$PATH
+```
+
 Build:
 
-bash
+```bash
 mvn -DskipTests package
+```
+
 Run local jar with external config:
 
-bash
+```bash
 java -Dmssql.log.sync.parentFirst=true \
   -jar target/mssql-log-analysis-job-1.0.0-SNAPSHOT.jar \
   /path/to/application.yaml
+```
+
 Run with Flink:
 
-bash
+```bash
 flink run -c com.neuf.mssqllogsync.MsSqlLogAnalysisJob \
   target/mssql-log-analysis-job-1.0.0-SNAPSHOT.jar \
   /etc/mssql-log-sync/application.yaml
+```
+
 Tests:
 
-bash
+```bash
 mvn test
 ```
 
-Unit tests cover decoders, type codecs, transaction tracker, enrich operator, serializers, topic routing, Doris schema sync and config parsing (49 tests, all green). Runtime evidence against real SQL Server is captured under docs/ and ignored tmp/test-output/ files.
+Unit tests cover decoders, type codecs, transaction tracker, enrich operator, serializers, topic routing, Doris schema sync and config parsing (50 tests, all green). Runtime evidence against real SQL Server is captured under docs/ and ignored tmp/test-output/ files.
 
-Configuration and Secrets
-Template config: src/main/resources/application.yaml.
+## Configuration and Secrets
 
-Local secret config: src/main/resources/application-local.yaml is git-ignored and excluded from the shaded jar.
+Template config: `src/main/resources/application.yaml`.
+
+Local secret config: `src/main/resources/application-local.yaml` is git-ignored and excluded from the shaded jar.
 
 Never commit real JDBC URLs, usernames, passwords, tokens, connection strings, or environment files.
 
 In reports, always replace secrets with [REDACTED].
 
-Test configs may exist outside the repo, e.g. /tmp/mssql-log-sync-test*.yaml; treat them as sensitive and do not print credentials.
+Test configs may exist outside the repo, e.g. `/tmp/mssql-log-sync-test*.yaml`; treat them as sensitive and do not print credentials.
 
-Data Warehouse Synchronization Contract (Critical)
+## Data Warehouse Synchronization Contract (Critical)
 This project targets high-volume / high-update-frequency data-warehouse synchronization when direct access to the SQL Server primary is unavailable. It is **not** a strict database-replication or event-time CDC implementation; strict CDC semantics are left to official SQL Server CDC or similar products.
 
 The primary contract is latest-state synchronization:
@@ -104,14 +113,17 @@ Physical artifacts: fn_dblog may contain records for index modifications, alloca
 
 Idempotent output: Sinks (especially Kafka and Doris) should receive events that can be safely replayed. Use primary-key upsert/delete semantics and event identifiers such as LSN + sequence where needed for deduplication.
 
-Current Parser Findings / Repair Context
+## Current Parser Findings / Repair Context
+
 Before fixing parser correctness issues, read:
 
-text
+```text
 docs/mssql-parser-findings-for-claude.md
+```
+
 That document contains the current evidence report, reproduction contexts, severity ranking, and recommended repair order. It is the main task briefing for a future parser-fix pass.
 
-Highest priority known issues:
+### Highest priority known issues:
 
 Rolled-back operations are emitted as committed CDC events, including full rollback and savepoint rollback. → Violates constraint #1.
 → **Fixed (2026-06-16+) + Docker verified (2026-08-12)**: TransactionTracker buffers row events by transaction and emits only on commit/prep; full abort and savepoint rollback drop buffered events. Covered by TransactionTrackerTest + SQL Server 2019 Docker replay (transaction 0000:0000033e: `Dropped 2 buffered event(s) for savepoint compensation`, only committed 616160/616162 emitted, rolled-back 616161/616163 suppressed). Savepoint detection uses LCX_MARK_AS_GHOST compensation heuristics — validated on this SQL Server 2019 shape; exotic versions/log shapes may still need revalidation.
@@ -137,7 +149,7 @@ Direct decode and lazy enrichment have inconsistent output contracts for unsuppo
 No-PK table UPDATE/upsert semantics are unsafe.
 → **Mitigated**: no-PK UPDATEs cannot be enriched and are not emitted as normal CDC; MetaLoader skips non-heap/clustered tables. Append-only/raw/dead-letter mode for no-PK tables is not implemented — document explicitly before use.
 
-Preferred repair order (aligned with synchronization constraints):
+### Preferred repair order (aligned with synchronization constraints):
 
 Transaction filtering: buffer/correlate transaction records and emit only committed row changes; handle savepoint rollback. → Done (unit + SQL Server 2019 Docker verified); compensation heuristic validated on this version.
 
@@ -155,54 +167,54 @@ Output contract: define consistent behavior for unsupported/computed/rowversion/
 
 Document physical semantics: MERGE expansion, trigger side effects, FK cascades, PK update as DELETE+INSERT, pk-only DELETE. → Open (P2).
 
-Testing Guidance
+## Testing Guidance
+
 When testing SQL Server log parsing:
 
 Capture a fresh cursor first:
 
-sql
+```sql
 SELECT MAX([Current LSN]) FROM sys.fn_dblog(NULL, NULL);
-Configure source.startLsn to that value before mutating test rows.
+```
 
-Start the parser and wait for Output modes resolved.
+Configure `source.startLsn` to that value before mutating test rows.
+
+Start the parser and wait for `Output modes resolved`.
 
 Execute narrow test DML against dedicated test tables/IDs only.
 
 Preserve both:
 
-raw logical operations, e.g. RAW|INSERT|... logs;
-
-parser JSON output and filtered event logs.
+- raw logical operations, e.g. `RAW|INSERT|...` logs;
+- parser JSON output and filtered event logs.
 
 Compare by table, op, primary key, LSN/order, before/after fields, and raw warning logs.
 
 Do not use broad DROP, TRUNCATE, or unscoped DELETE outside dedicated test tables.
 
-Synchronization-specific test scenarios (add these to regression suite):
+### Synchronization-specific test scenarios (add these to regression suite):
 
-Multi-row transactions that commit, rollback, or partially rollback via savepoints.
+- Multi-row transactions that commit, rollback, or partially rollback via savepoints.
+- Sequential UPDATEs to the same row within a short window; verify before correctness.
+- Large LOB columns and row-overflow data; verify alignment of subsequent columns.
+- Schema change mid-sync: ADD/DROP column and ALTER type, check fail or refresh behavior.
+- No-PK table operations: document expected output and ensure no silent data loss.
+- High-frequency small transactions to verify latency and checkpoint overhead.
 
-Sequential UPDATEs to the same row within a short window; verify before correctness.
+### Useful evidence pattern already used in this repo:
 
-Large LOB columns and row-overflow data; verify alignment of subsequent columns.
-
-Schema change mid-sync: ADD/DROP column and ALTER type, check fail or refresh behavior.
-
-No-PK table operations: document expected output and ensure no silent data loss.
-
-High-frequency small transactions to verify latency and checkpoint overhead.
-
-Useful evidence pattern already used in this repo:
-
-text
+```text
 tmp/test-output/raw-sqlserver-ops-*.log
 tmp/test-output/parsed-events-json-*.log
 tmp/test-output/parsed-events-filtered-*.log
 tmp/test-output/flink-sync-run-*.log
 tmp/test-output/flink-warnings-*.log
-tmp/ is git-ignored; move durable human-readable summaries into docs/ when they should be kept.
+```
 
-Coding Guidelines
+`tmp/` is git-ignored; move durable human-readable summaries into `docs/` when they should be kept.
+
+## Coding Guidelines
+
 Keep Java source compatible with Java 11.
 
 Prefer small, focused changes in the existing package layout.
@@ -223,20 +235,17 @@ When implementing transaction buffering, watch memory: set a maximum buffer time
 
 Ensure all Flink operators are properly checkpointed; any in-memory state that must survive failure should be stored in Flink state (RocksDB preferred for large state).
 
-Files That Should Usually Not Be Committed
-target/
+## Files That Should Usually Not Be Committed
 
-tmp/
+- `target/`
+- `tmp/`
+- `*.class`, `*.jar`, runtime logs/checkpoints/savepoints
+- `src/main/resources/application-local.yaml`
+- `.env`, `.env.local`, `*.local.yaml`
+- any real database credentials or connection strings
 
-*.class, *.jar, runtime logs/checkpoints/savepoints
+## Reporting Back
 
-src/main/resources/application-local.yaml
-
-.env, .env.local, *.local.yaml
-
-any real database credentials or connection strings
-
-Reporting Back
 When reporting test/fix results:
 
 Include exact files touched.
