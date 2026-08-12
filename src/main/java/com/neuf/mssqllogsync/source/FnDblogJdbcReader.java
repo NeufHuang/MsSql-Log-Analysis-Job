@@ -10,6 +10,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -34,6 +35,8 @@ public class FnDblogJdbcReader implements AutoCloseable {
 
     private Connection connection;
     private PreparedStatement statement;
+    /** Dedicated connection holding the single-instance app lock (see acquireSingleInstanceLock). */
+    private Connection lockConnection;
 
     public FnDblogJdbcReader(SyncConfig.SourceConfig config, SchemaCache cache) {
         this.config = config;
@@ -68,7 +71,8 @@ public class FnDblogJdbcReader implements AutoCloseable {
                 "  [RowLog Contents 2], [RowLog Contents 3], " +
                 "  [RowLog Contents 4], " +
                 "  [Offset in Row], [Modify Size], " +
-                "  [Page ID], [Slot ID] " +
+                "  [Page ID], [Slot ID], " +
+                "  [End Time] " +
                 "FROM sys.fn_dblog(NULL, NULL) " +
                 "WHERE [Current LSN] > ? " +
                 "  AND ( " +
@@ -89,6 +93,64 @@ public class FnDblogJdbcReader implements AutoCloseable {
             connection.setAutoCommit(true);
             statement = connection.prepareStatement(querySql);
             LOG.info("Opened JDBC connection for fn_dblog polling, alloc_units={}", cache.allocUnitIds());
+        }
+    }
+
+    /**
+     * Acquire a SQL Server application lock that serializes multiple Flink job
+     * instances polling the same fn_dblog. sp_getapplock with exclusive mode returns
+     * 0 on success and non-zero (e.g. -1 timeout) if another session already holds it.
+     * A dedicated connection holds the lock for the lifetime of this reader, so it
+     * must be released via {@link #releaseSingleInstanceLock()} and is not rebuilt by
+     * {@link #resetConnection()} (which only resets the polling connection).
+     *
+     * @param lockName stable per-source lock name
+     */
+    public void acquireSingleInstanceLock(String lockName) throws Exception {
+        if (lockConnection != null) {
+            throw new IllegalStateException("Single-instance lock already acquired");
+        }
+        lockConnection = DriverManager.getConnection(
+                config.getJdbcUrl(), config.getUsername(), config.getPassword());
+        lockConnection.setAutoCommit(false);
+        // sp_getapplock with @LockOwner='Transaction' requires an active transaction.
+        try (Statement st = lockConnection.createStatement()) {
+            st.execute("BEGIN TRANSACTION");
+        }
+        // Lock name is an internal hash (hex), safe to inline; sp_getapplock returns
+        // 0 = granted, 1 = granted after wait, negative = error/timeout/other session holds it.
+        String sql = "DECLARE @r int; EXEC @r = sys.sp_getapplock @Resource=N'" + lockName
+                + "', @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=0; SELECT @r";
+        try (PreparedStatement ps = lockConnection.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                int result = rs.getInt(1);
+                if (result != 0) {
+                    lockConnection.rollback();
+                    lockConnection.close();
+                    lockConnection = null;
+                    throw new IllegalStateException(
+                            "Could not acquire single-instance app lock '" + lockName
+                                    + "' (sp_getapplock result=" + result + "). Another mssql-log-sync "
+                                    + "job may be running against the same source. Set source.singleInstance=false "
+                                    + "to override, or stop the other job.");
+                }
+            }
+        }
+        LOG.info("Acquired single-instance app lock '{}'", lockName);
+    }
+
+    /** Release the single-instance app lock held by the dedicated lock connection. */
+    public void releaseSingleInstanceLock() {
+        if (lockConnection != null) {
+            try {
+                lockConnection.commit(); // @LockOwner='Transaction' releases on commit
+                lockConnection.close();
+            } catch (SQLException ignored) {
+                // Best-effort; the server releases the lock when the session dies.
+            } finally {
+                lockConnection = null;
+            }
         }
     }
 
@@ -148,6 +210,10 @@ public class FnDblogJdbcReader implements AutoCloseable {
                 r.pageId = rs.getString(14);
                 Object slot = rs.getObject(15);
                 r.slotId = (slot == null) ? -1 : ((Number) slot).intValue();
+                Object end = rs.getObject(16);
+                r.endTimeMs = (end instanceof java.sql.Timestamp)
+                        ? ((java.sql.Timestamp) end).getTime()
+                        : -1L;
                 r.rowLogLength = (r.rowLogContents0 != null ? r.rowLogContents0.length : 0)
                         + (r.rowLogContents1 != null ? r.rowLogContents1.length : 0);
                 rows.add(r);
@@ -171,6 +237,7 @@ public class FnDblogJdbcReader implements AutoCloseable {
 
     @Override
     public void close() {
+        releaseSingleInstanceLock();
         if (statement != null) {
             try { statement.close(); } catch (SQLException ignored) {}
             statement = null;
@@ -206,6 +273,8 @@ public class FnDblogJdbcReader implements AutoCloseable {
         public String pageId;
         /** Slot index within the page — together with pageId forms the RID for heap tables. */
         public int slotId;
+        /** Transaction end time (LOP_COMMIT_XACT rows only); epoch ms, -1 when unavailable. */
+        public long endTimeMs = -1L;
         public int rowLogLength;
     }
 }

@@ -67,16 +67,27 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     private transient Counter committedTransactionCounter;
     private transient Counter abortedTransactionCounter;
     private transient Counter transactionBufferOverflowCounter;
+    private transient Counter totalRowsDecodedCounter;
     private transient Counter schemaDriftDetectedCounter;
     private transient Counter schemaRefreshSuccessCounter;
     private transient Counter schemaRefreshFailureCounter;
     private transient volatile long lastFetchLatencyMs;
     private transient volatile int lastBatchSize;
     private transient volatile int schemaGeneration;
+    private transient volatile long lastEndToEndLatencyMs = -1L;
+    /** True when the most recent fetch was capped at batchSize (more rows pending). */
+    private transient volatile boolean sourceBatchFull;
     private transient Set<String> ddlTransactions;
 
     public FnDblogSource(SyncConfig config) {
         this.config = config;
+    }
+
+    /** Stable per-source app-lock name (jdbcUrl hash so distinct sources don't collide). */
+    private String singleInstanceLockName() {
+        String url = config.getSource().getJdbcUrl();
+        int hash = url == null ? 0 : url.hashCode();
+        return "mssql-log-sync:" + Integer.toHexString(hash);
     }
 
     /** Max active transactions before the buffer fails fast (from config). */
@@ -143,6 +154,9 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
             transactionTracker = new TransactionTracker(maxActiveTransactions(), maxEventsPerTransaction());
         }
         reader = new FnDblogJdbcReader(config.getSource(), schemaCache);
+        if (config.getSource().isSingleInstance()) {
+            reader.acquireSingleInstanceLock(singleInstanceLockName());
+        }
         if (lastLsn == null) {
             String configured = config.getSource().getStartLsn();
             if (configured != null && !configured.isBlank()) {
@@ -230,12 +244,15 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         committedTransactionCounter = g.counter("committedTransactions");
         abortedTransactionCounter = g.counter("abortedTransactions");
         transactionBufferOverflowCounter = g.counter("transactionBufferOverflow");
+        totalRowsDecodedCounter = g.counter("totalRowsDecoded");
         schemaDriftDetectedCounter = g.counter("schemaDriftDetected");
         schemaRefreshSuccessCounter = g.counter("schemaRefreshSuccess");
         schemaRefreshFailureCounter = g.counter("schemaRefreshFailure");
         g.gauge("lastLsn", (Gauge<String>) () -> lastLsn == null ? "" : lastLsn.value());
         g.gauge("lastFetchLatencyMs", (Gauge<Long>) () -> lastFetchLatencyMs);
         g.gauge("lastBatchSize", (Gauge<Integer>) () -> lastBatchSize);
+        g.gauge("endToEndLatencyMs", (Gauge<Long>) () -> lastEndToEndLatencyMs);
+        g.gauge("sourceBatchFull", (Gauge<Integer>) () -> sourceBatchFull ? 1 : 0);
         g.gauge("activeTransactions", (Gauge<Integer>) () -> transactionTracker == null ? 0 : transactionTracker.activeTransactions());
         g.gauge("bufferedTransactionEvents", (Gauge<Integer>) () -> transactionTracker == null ? 0 : transactionTracker.bufferedEvents());
         g.gauge("schemaGeneration", (Gauge<Integer>) () -> schemaGeneration);
@@ -256,6 +273,10 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
             }
             lastFetchLatencyMs = (System.nanoTime() - fetchStart) / 1_000_000L;
             lastBatchSize = batch.size();
+            // A fetch capped at batchSize means more log rows are pending below the
+            // cursor: the source is still catching up. Zero when caught up (idle).
+            sourceBatchFull = !batch.isEmpty()
+                    && batch.size() >= config.getSource().getBatchSize();
 
             if (batch.isEmpty()) {
                 sleepInterruptibly(config.getSource().getPollIntervalMs());
@@ -332,8 +353,18 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                     recordMetric(event);
                     ctx.collect(event);
                 }
-                if (!committed.isEmpty() && committedTransactionCounter != null) {
-                    committedTransactionCounter.inc();
+                if (!committed.isEmpty()) {
+                    if (committedTransactionCounter != null) {
+                        committedTransactionCounter.inc();
+                    }
+                    if (totalRowsDecodedCounter != null) {
+                        totalRowsDecodedCounter.inc(committed.size());
+                    }
+                    // End-to-end latency: time since this transaction committed
+                    // ([End Time] on the COMMIT record) until we emitted its events.
+                    if (row.endTimeMs > 0) {
+                        lastEndToEndLatencyMs = System.currentTimeMillis() - row.endTimeMs;
+                    }
                 }
                 break;
             case "LOP_ABORT_XACT":
@@ -541,6 +572,9 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
             reader.close();
         }
         reader = new FnDblogJdbcReader(config.getSource(), schemaCache);
+        if (config.getSource().isSingleInstance()) {
+            reader.acquireSingleInstanceLock(singleInstanceLockName());
+        }
         java.util.function.IntConsumer onRetry = attempt -> {
             if (connectionRetriesCounter != null) connectionRetriesCounter.inc();
         };

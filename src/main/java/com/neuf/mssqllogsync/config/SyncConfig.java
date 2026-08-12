@@ -54,6 +54,14 @@ public class SyncConfig implements Serializable {
         private RetryConfig retry = new RetryConfig();
         /** In-memory transaction buffer guards (see {@link TransactionBufferConfig}). */
         private TransactionBufferConfig transactionBuffer = new TransactionBufferConfig();
+        /**
+         * true (default): acquire a SQL Server application lock (sp_getapplock) at
+         * startup and fail fast if another job already holds it. Prevents two Flink
+         * job instances from polling the same fn_dblog and corrupting each other's
+         * LSN checkpoint (duplicate/lost events). Disable only for single-instance
+         * testing where no HA is needed.
+         */
+        private boolean singleInstance = true;
 
         public String getType() { return type; }
         public void setType(String type) { this.type = type; }
@@ -87,6 +95,9 @@ public class SyncConfig implements Serializable {
 
         public TransactionBufferConfig getTransactionBuffer() { return transactionBuffer; }
         public void setTransactionBuffer(TransactionBufferConfig transactionBuffer) { this.transactionBuffer = transactionBuffer; }
+
+        public boolean isSingleInstance() { return singleInstance; }
+        public void setSingleInstance(boolean singleInstance) { this.singleInstance = singleInstance; }
     }
 
     /**

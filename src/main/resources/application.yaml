@@ -37,6 +37,10 @@ source:
   transactionBuffer:
     maxActiveTransactions: 1000
     maxEventsPerTransaction: 10000
+  # Acquire a SQL Server application lock (sp_getapplock) at startup to prevent
+  # a second Flink job instance from polling the same fn_dblog and corrupting
+  # the LSN checkpoint. true = fail fast if another job holds the lock.
+  singleInstance: true
 
 sink:
   type: console              # console | kafka | doris

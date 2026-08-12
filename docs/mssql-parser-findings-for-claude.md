@@ -39,12 +39,20 @@
 
 | 优先级 | 问题 | 说明 |
 |---|---|---|
-| P0/P1 | savepoint 启发式需真实 `fn_dblog` 复核 | compensation 匹配 `LOP_DELETE_ROWS + LCX_MARK_AS_GHOST + 空 contents`，可能未覆盖所有 SQL Server 版本/日志形状 |
 | P1 | unsupported 列输出契约不一致 | direct decode 出 `<unsupported:...>` 占位符，enrichment 反查却含真实 LOB/XML 值 |
 | P1 | direct/enrichment 类型序列化不一致 | binary/datetime2/datetimeoffset/rowversion/XML/LOB 需统一序列化策略 |
 | P1/P2 | no-PK 表 upsert 语义 | 已抑制 unsafe UPDATE；append-only/raw/dead-letter 模式未实现 |
-| P2 | 结构化 dead-letter 通道 | 被跳过的事件仅 metric/日志可观测，不可恢复 |
-| P2 | 物理语义文档 | MERGE/trigger/cascade/PK-update-as-DELETE+INSERT/pk-only-DELETE 未文档化 |
+| P2 | 结构化 dead-letter 通道 | 当前被跳过的事件可观测（`enrichFail`/`undecodable`/`totalRowsDecoded` metric + 结构化日志）但对账依赖人工；独立 DLQ sink 未实现 |
+
+## 生产就绪（新增，2026-08-12）
+
+| 项 | 说明 |
+|---|---|
+| 单实例约束 | `source.singleInstance=true`（默认）用 `sp_getapplock` 防双跑，Docker 实测 job B 因锁失败退出 |
+| 端到端延迟 | `mssql.fnDblog.endToEndLatencyMs`（提交→sink）+ `sourceBatchFull`（LSN 落后指示） |
+| 对账 | `totalRowsDecoded` 累计计数，可与源表 count 比对 |
+| checkpoint 幂等 | Docker 实测崩溃恢复后不重发已提交事件 |
+| 物理语义文档化 | README「物理日志语义」章节：PK-update=DELETE+INSERT / MERGE / trigger / cascade / pk-only |
 
 ## 测试场景
 

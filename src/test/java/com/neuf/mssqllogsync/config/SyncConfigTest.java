@@ -15,6 +15,20 @@ class SyncConfigTest {
     }
 
     @Test
+    void singleInstanceDefaultsToTrue() {
+        SyncConfig cfg = parse("source:\n  jdbcUrl: jdbc:sqlserver://h:1433;databaseName=d\n");
+        org.junit.jupiter.api.Assertions.assertTrue(cfg.getSource().isSingleInstance());
+    }
+
+    @Test
+    void singleInstanceOverrideFromYaml() {
+        SyncConfig cfg = parse("source:\n"
+                + "  jdbcUrl: jdbc:sqlserver://h:1433;databaseName=d\n"
+                + "  singleInstance: false\n");
+        org.junit.jupiter.api.Assertions.assertFalse(cfg.getSource().isSingleInstance());
+    }
+
+    @Test
     void transactionBufferDefaultsAreSane() {
         SyncConfig cfg = parse("source:\n  jdbcUrl: jdbc:sqlserver://h:1433;databaseName=d\n");
         SyncConfig.TransactionBufferConfig tb = cfg.getSource().getTransactionBuffer();

@@ -194,6 +194,8 @@ UPDATE 在 `output.update.mode=full-image` 时由 `EnrichOperator` 反查补齐�
 
 按 metric group 划分；可通过 Flink Web UI / Prometheus reporter / JMX 采集。
 
+> Prometheus 采集配置示例见 [`conf/flink-conf-prometheus.yaml`](conf/flink-conf-prometheus.yaml)（Flink `metrics.reporter.promfactory` 片段）。生产建议对 `endToEndLatencyMs`、`sourceBatchFull`、`activeTransactions`、`enrichFail` 设置告警。
+
 ### `mssql.fnDblog.*`（Source）
 
 | 名称 | 类型 | 说明 |
@@ -206,9 +208,17 @@ UPDATE 在 `output.update.mode=full-image` 时由 `EnrichOperator` 反查补齐�
 | `modifyColumnsRaw` | Counter | LOP_MODIFY_COLUMNS 透传计数 |
 | `undecodable` | Counter | 未能转换为 ChangeEvent 的原日志行数 |
 | `connectionRetries` | Counter | reader 触发的退避重试次数 |
+| `committedTransactions` | Counter | 已提交事务数 |
+| `abortedTransactions` | Counter | 已丢弃（回滚）事务数 |
+| `transactionBufferOverflow` | Counter | 事务缓冲超限 fail-fast 次数 |
+| `totalRowsDecoded` | Counter | 累计解码并发出的行数（用于与源表 count 对账） |
 | `lastLsn` | Gauge\<String\> | 最近推进的 LSN 游标 |
 | `lastFetchLatencyMs` | Gauge\<Long\> | 最近一次 fn_dblog 查询耗时 (ms) |
 | `lastBatchSize` | Gauge\<Integer\> | 最近一次拉取的批大小 |
+| `endToEndLatencyMs` | Gauge\<Long\> | 最近一次事务「提交→sink」端到端延迟 (ms)；`-1` 表示未知 |
+| `sourceBatchFull` | Gauge\<Integer\> | 最近一次拉取是否满载（1=仍有积压待消费，0=已追平） |
+| `activeTransactions` | Gauge\<Integer\> | 当前缓冲中的活跃事务数 |
+| `bufferedTransactionEvents` | Gauge\<Integer\> | 当前缓冲的事件总数 |
 
 ### `mssql.enrich.*`（EnrichOperator）
 
@@ -227,6 +237,16 @@ UPDATE 在 `output.update.mode=full-image` 时由 `EnrichOperator` 反查补齐�
 | `serializeErrors` | Counter | 序列化失败次数（伴随异常上抛） |
 
 > Kafka/Doris 自身的连接器内置指标（如 `KafkaSinkWriter` / Stream Load 提交指标）由各自连接器另行暴露，不在此命名空间内。
+
+## 物理日志语义（行为约定）
+
+本项目解析 `fn_dblog` 的**物理日志记录**，以下场景的语义与业务级 CDC 不同，消费方需了解：
+
+- **主键更新 = DELETE + INSERT**：SQL Server 对 PK 列 UPDATE 会生成物理删除 + 插入两条记录，本项目照实发出两条事件（DELETE 旧键 + INSERT 新键）。对主键 upsert sink 是安全且一致的；消费方需自行按 `(table, op, primaryKey)` 去重/合并。
+- **MERGE**：展开为底层 INSERT / UPDATE / DELETE 物理操作，逐条发事件。
+- **Trigger 副作用**：AFTER 触发器写入的审计/衍生表会作为正常事件发出（与触发它的业务事件同事务，同时提交）。
+- **FK 级联删除**：子表级联删除作为独立的 child DELETE 事件发出。
+- **delete.mode=pk-only**：DELETE 事件只含主键字段（默认）。
 
 ## 已知限制
 
