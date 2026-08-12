@@ -84,7 +84,8 @@ public class FnDblogJdbcReader implements AutoCloseable {
                 "  [Page ID], [Slot ID], " +
                 "  [Begin Time], [End Time] " +
                 "FROM sys.fn_dblog('" + LSN_PLACEHOLDER + "', NULL) " +
-                "WHERE ( " +
+                "WHERE [Current LSN] > ? " +
+                "  AND ( " +
                 "    ( [Operation] IN ('LOP_INSERT_ROWS','LOP_DELETE_ROWS','LOP_MODIFY_ROW','LOP_MODIFY_COLUMNS') " +
                 "      AND [Context] IN ('LCX_HEAP','LCX_CLUSTERED','LCX_MARK_AS_GHOST') " +
                 "      AND [AllocUnitId] IN (" + in + ") ) " +
@@ -195,11 +196,15 @@ public class FnDblogJdbcReader implements AutoCloseable {
         ensureOpen();
         // fn_dblog's start LSN needs the "0x" varbinary prefix and cannot be
         // parameterized via JDBC (OpenRowset/DBLog), so we inline it per fetch.
-        String sql = queryTemplate.replace(LSN_PLACEHOLDER, "0x" + lastLsn.value())
-                .replace("TOP (?)", "TOP (" + config.getBatchSize() + ")");
+        // The WHERE [Current LSN] > ? (open interval) is parameterized so the row
+        // whose LSN equals lastLsn is NOT re-read on the next batch — fn_dblog's
+        // range argument is closed (>=), which would otherwise emit it twice.
+        String sql = queryTemplate.replace(LSN_PLACEHOLDER, "0x" + lastLsn.value());
         List<LogRow> rows = new ArrayList<>();
-        try (Statement st = connection.createStatement();
-             ResultSet rs = st.executeQuery(sql)) {
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setInt(1, config.getBatchSize());
+            ps.setString(2, lastLsn.value());
+            ResultSet rs = ps.executeQuery();
             while (rs.next()) {
                 LogRow r = new LogRow();
                 r.currentLsn = rs.getString(1);
