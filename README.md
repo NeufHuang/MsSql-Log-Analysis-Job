@@ -1,6 +1,6 @@
 # MsSql-Log-Analysis-Job (v3)
 
-基于 **Flink 1.18 + Java 11**，从 **SQL Server 2019/2022 Always On 只读副本**通过 `sys.fn_dblog()` 增量拉取事务日志，解码出 INSERT/UPDATE/DELETE 变更事件，并写入下游（Console / Kafka / Doris）。
+基于 **Flink 1.20 + Java 11**，从 **SQL Server 2019/2022 Always On 只读副本**通过 `sys.fn_dblog()` 增量拉取事务日志，解码出 INSERT/UPDATE/DELETE 变更事件，并写入下游（Console / Kafka / Doris）。
 
 > 适用场景：源端无法启用 SQL Server CDC（不愿改主库配置、不愿装 Capture/Cleanup 作业），又能容忍轻微延迟的准实时同步。
 
@@ -66,6 +66,21 @@ flink run -c com.neuf.mssqllogsync.MsSqlLogAnalysisJob \
 ```
 
 第二个可选参数用于 MiniCluster / 测试场景从指定 savepoint 恢复；生产环境请用 `flink run -s` 标准方式。
+
+### Docker（基于 `flink:1.20.5`）
+
+```bash
+docker build -t mssql-log-sync:1.20.5 .          # 见仓库根 Dockerfile
+# MiniCluster 本地跑（挂载配置）
+docker run --rm --network host \
+  -v /path/to/application.yaml:/etc/mssql-log-sync/application.yaml \
+  mssql-log-sync:1.20.5 \
+  bash -c 'java -Dmssql.log.sync.parentFirst=true \
+    -cp "/opt/flink/lib/*:/opt/flink/usrlib/mssql-log-analysis-job.jar" \
+    com.neuf.mssqllogsync.MsSqlLogAnalysisJob /etc/mssql-log-sync/application.yaml'
+```
+
+生产环境用 Flink Standalone / K8s 时，以该镜像作为 JobManager / TaskManager 镜像，作业 jar 已内置在 `/opt/flink/usrlib/`。镜像不含 DB 凭据，配置通过 volume 挂载。
 
 ## 部署要点
 
@@ -292,4 +307,4 @@ docker exec mssql-2019 /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P 'T
 - [ap0405140/MSSQLLogAnalyzer](https://github.com/ap0405140/MSSQLLogAnalyzer)：T-SQL 端完整解码 fn_dblog 的实现，借鉴了 Operation/Context 分类和 AllocUnitId → object 映射方法。
 - [rainmakerho/RecoverDeletedDataSQL](https://github.com/rainmakerho/RecoverDeletedDataSQL)：删除数据恢复，借鉴 RowLog Contents 0/1 含义。
 - [shamvil89/DBA_LogReader](https://github.com/shamvil89/DBA_LogReader)：日志监控/报告思路，启发轮询节流策略。
-- [apache/doris-flink-connector](https://github.com/apache/doris-flink-connector)：Doris sink 基于其 `flink-doris-connector-1.18`。
+- [apache/doris-flink-connector](https://github.com/apache/doris-flink-connector)：Doris sink 基于其 `flink-doris-connector-1.20`。

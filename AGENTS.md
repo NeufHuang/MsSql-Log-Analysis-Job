@@ -1,10 +1,10 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance for Claude Code when working in this repository.
+This file provides guidance for AI coding agents working in this repository.
 
 ## Project Overview
 
-`mssql-log-sync` is a Java 11 / Apache Flink 1.18 job that reads SQL Server transaction log records via `sys.fn_dblog()` and emits CDC-like `INSERT` / `UPDATE` / `DELETE` events to Console, Kafka, or Doris.
+`mssql-log-sync` is a Java 11 / Apache Flink 1.20 job that reads SQL Server transaction log records via `sys.fn_dblog()` and emits CDC-like `INSERT` / `UPDATE` / `DELETE` events to Console, Kafka, or Doris.
 
 **Primary use case:** SQL Server 2019/2022 Always On readable secondary where native SQL Server CDC cannot be enabled and the job cannot connect directly to the primary. The tool acts as a **log-based latest-state synchronization agent** for data-warehouse / lakehouse targets under high data volume and high update frequency. It is intended to keep downstream datasets converged to the latest committed source rows, not to provide replication-grade strict CDC semantics.
 
@@ -12,7 +12,7 @@ This file provides guidance for Claude Code when working in this repository.
 
 - Java 11
 - Maven
-- Apache Flink 1.18.1
+- Apache Flink 1.20.5
 - SQL Server JDBC driver `mssql-jdbc 12.6.1.jre11`
 - Jackson / SnakeYAML / Log4j2
 - Optional sinks: Console, Kafka, Doris Stream Load
@@ -118,7 +118,7 @@ Idempotent output: Sinks (especially Kafka and Doris) should receive events that
 Before fixing parser correctness issues, read:
 
 ```text
-docs/mssql-parser-findings-for-claude.md
+docs/parser-findings.md
 ```
 
 That document contains the current evidence report, reproduction contexts, severity ranking, and recommended repair order. It is the main task briefing for a future parser-fix pass.
