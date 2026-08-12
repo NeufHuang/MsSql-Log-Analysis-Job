@@ -75,7 +75,11 @@ public class JdbcRowFetcher implements RowFetcher {
             for (int i = 0; i < cols.size(); i++) {
                 ColumnMeta col = cols.get(i);
                 Object val = rs.getObject(i + 1);
-                row.put(col.getName(), val);
+                // Normalize JDBC values into the same wire shape as the direct log
+                // decoder (TypeCodec): binary -> 0x..., time -> ISO string, unsupported
+                // -> <skip:...>. Keeps enrich/UPDATE output consistent with direct
+                // INSERT/DELETE so consumers see one format per column.
+                row.put(col.getName(), JdbcValueNormalizer.normalize(col, val));
             }
             return row;
         }
