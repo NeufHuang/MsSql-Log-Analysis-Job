@@ -64,7 +64,9 @@ Tests:
 
 bash
 mvn test
-There may be few/no formal unit tests; much current evidence is captured under docs/ and ignored tmp/test-output/ files.
+```
+
+Unit tests cover decoders, type codecs, transaction tracker, enrich operator, serializers, topic routing, Doris schema sync and config parsing (49 tests, all green). Runtime evidence against real SQL Server is captured under docs/ and ignored tmp/test-output/ files.
 
 Configuration and Secrets
 Template config: src/main/resources/application.yaml.
@@ -112,38 +114,46 @@ That document contains the current evidence report, reproduction contexts, sever
 Highest priority known issues:
 
 Rolled-back operations are emitted as committed CDC events, including full rollback and savepoint rollback. → Violates constraint #1.
+→ **Fixed (2026-06-16+)**: TransactionTracker buffers row events by transaction and emits only on commit/prep; full abort and savepoint rollback drop buffered events. Covered by TransactionTrackerTest and live replay (baseId=616160/717170). Savepoint detection remains heuristic (LCX_MARK_AS_GHOST compensation rows) — revalidate against real fn_dblog shapes before relying on edge-case savepoint semantics.
 
 UPDATE full-image enrichment reads the current row after later updates/deletes, so events can collapse to final state or downgrade to raw partial records. → Violates constraint #3.
+→ **Accepted for latest-state contract**: current-row lazy fetch is the documented warehouse behavior for PK-upsert sinks; missing-row UPDATEs are skipped (counted) instead of downgraded to raw-only CDC. onFetchError=fail|skip selects fetch-failure policy. Not suitable for strict CDC/audit.
 
 Raw partial UPDATE records can be emitted as normal CDC events with before=null, after=null, or primaryKey=null.
+→ **Fixed**: source fallbacks suppress undecodable LOP_MODIFY_ROW / LOP_MODIFY_COLUMNS (counted as undecodable); EnrichOperator skips missing-row UPDATEs. No structured dead-letter stream yet — skipped events are only observable via metrics/logs.
 
 Unsupported columns can corrupt direct row decode alignment: LOB/max, computed, rowversion, sparse, column_set.
+→ **Partially fixed**: unsupported in-row variable slots are kept in VarOffsetArray and 0x8000 complex-offset flags are masked; unit-tested. Other physical layouts (row-overflow, sparse, column_set) still need integration coverage.
 
 SQL Server type decoding has confirmed bugs for money, datetime, smalldatetime, plus bit NULL and datetime2 enrichment precision/timezone issues.
+→ **Partially fixed**: money/smalldatetime/datetime decoders unit-tested against observed byte layouts; bit NULL honored via null bitmap. datetime2 enrichment precision/timezone and direct/enrichment serialization consistency remain open.
 
 Schema drift is not handled; metadata cache does not refresh after DDL such as ALTER TABLE ADD COLUMN.
+→ **Fixed**: DDL transaction-name detection proactively refreshes configured table metadata on DDL commit; NCol mismatch triggers reactive reload via SchemaDriftException; JdbcRowFetcher statement cache invalidated. Verified live (baseId=939390/949490/969690).
 
 Direct decode and lazy enrichment have inconsistent output contracts for unsupported/special columns.
+→ **Open (P1)**: direct decode emits <unsupported:...> placeholders while enrichment returns real LOB/XML values. Needs one consistent policy.
 
 No-PK table UPDATE/upsert semantics are unsafe.
+→ **Mitigated**: no-PK UPDATEs cannot be enriched and are not emitted as normal CDC; MetaLoader skips non-heap/clustered tables. Append-only/raw/dead-letter mode for no-PK tables is not implemented — document explicitly before use.
 
 Preferred repair order (aligned with synchronization constraints):
 
-Transaction filtering: buffer/correlate transaction records and emit only committed row changes; handle savepoint rollback.
+Transaction filtering: buffer/correlate transaction records and emit only committed row changes; handle savepoint rollback. → Done (unit + live verified); revalidate savepoint heuristics on real log shapes.
 
-UPDATE semantics: stop treating current-row lazy fetch as event-time truth.
+UPDATE semantics: stop treating current-row lazy fetch as event-time truth. → Documented as latest-state contract; missing-row UPDATEs skipped, fetch failures fail-fast or skip via onFetchError.
 
-Raw partial event routing: do not emit malformed raw fragments as normal CDC.
+Raw partial event routing: do not emit malformed raw fragments as normal CDC. → Done; skipped events counted, dead-letter stream still future work.
 
-Row decoder alignment: unsupported columns must not corrupt supported decoded columns.
+Row decoder alignment: unsupported columns must not corrupt supported decoded columns. → Done for in-row variable slots; broader physical layouts pending.
 
-Type codecs: fix money, datetime, smalldatetime, bit NULL, datetime2 serialization policy.
+Type codecs: fix money, datetime, smalldatetime, bit NULL, datetime2 serialization policy. → money/datetime/smalldatetime/bit NULL done; datetime2 consistency open.
 
-Metadata/schema drift: refresh metadata or fail clearly on unsupported DDL.
+Metadata/schema drift: refresh metadata or fail clearly on unsupported DDL. → Done (proactive + reactive, live verified).
 
-Output contract: define consistent behavior for unsupported/computed/rowversion/sparse/LOB fields.
+Output contract: define consistent behavior for unsupported/computed/rowversion/sparse/LOB fields. → Open (P1).
 
-Document physical semantics: MERGE expansion, trigger side effects, FK cascades, PK update as DELETE+INSERT, pk-only DELETE.
+Document physical semantics: MERGE expansion, trigger side effects, FK cascades, PK update as DELETE+INSERT, pk-only DELETE. → Open (P2).
 
 Testing Guidance
 When testing SQL Server log parsing:

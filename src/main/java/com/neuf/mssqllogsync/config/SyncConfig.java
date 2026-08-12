@@ -52,6 +52,8 @@ public class SyncConfig implements Serializable {
         private OutputConfig output = new OutputConfig();
         /** Connection-level retry policy for transient JDBC failures. */
         private RetryConfig retry = new RetryConfig();
+        /** In-memory transaction buffer guards (see {@link TransactionBufferConfig}). */
+        private TransactionBufferConfig transactionBuffer = new TransactionBufferConfig();
 
         public String getType() { return type; }
         public void setType(String type) { this.type = type; }
@@ -82,6 +84,35 @@ public class SyncConfig implements Serializable {
 
         public RetryConfig getRetry() { return retry; }
         public void setRetry(RetryConfig retry) { this.retry = retry; }
+
+        public TransactionBufferConfig getTransactionBuffer() { return transactionBuffer; }
+        public void setTransactionBuffer(TransactionBufferConfig transactionBuffer) { this.transactionBuffer = transactionBuffer; }
+    }
+
+    /**
+     * Guards for the in-memory transaction buffer in {@code FnDblogSource}. The
+     * source must buffer row events until the matching commit record is observed
+     * (committed-only filtering). These limits protect the TaskManager from
+     * unbounded buffering when a single transaction touches a very large number
+     * of rows (bulk UPDATE/DELETE) or many transactions stay open concurrently.
+     *
+     * <p>When a limit is exceeded the job fails fast with a descriptive error
+     * instead of silently emitting potentially uncommitted data. The task will
+     * then restart per {@code flink.restartStrategy} and replay the same log
+     * batch, so with an unlimited restart strategy this becomes a hard stop:
+     * raise the limits for your workload or review the offending transaction.
+     */
+    public static class TransactionBufferConfig implements Serializable {
+        private static final long serialVersionUID = 1L;
+        /** Max concurrent open transactions buffered before failing fast. */
+        private int maxActiveTransactions = 1000;
+        /** Max buffered row events per single transaction before failing fast. */
+        private int maxEventsPerTransaction = 10000;
+
+        public int getMaxActiveTransactions() { return maxActiveTransactions; }
+        public void setMaxActiveTransactions(int maxActiveTransactions) { this.maxActiveTransactions = maxActiveTransactions; }
+        public int getMaxEventsPerTransaction() { return maxEventsPerTransaction; }
+        public void setMaxEventsPerTransaction(int maxEventsPerTransaction) { this.maxEventsPerTransaction = maxEventsPerTransaction; }
     }
 
     /**
@@ -143,9 +174,19 @@ public class SyncConfig implements Serializable {
          * setting it today logs a warning and falls back to "changed-only".
          */
         private String mode = "changed-only";
+        /**
+         * EnrichOperator lazy-fetch failure policy when update.mode=full-image.
+         * "fail" (default): the task fails fast and Flink restarts per its restart
+         * strategy — the offending row keeps failing until fixed or skipped.
+         * "skip": log + count the failure and drop this UPDATE, relying on a later
+         * INSERT/DELETE to represent the final dataset state. No dead-letter yet.
+         */
+        private String onFetchError = "fail";
 
         public String getMode() { return mode; }
         public void setMode(String mode) { this.mode = mode; }
+        public String getOnFetchError() { return onFetchError; }
+        public void setOnFetchError(String onFetchError) { this.onFetchError = onFetchError; }
     }
 
     // ----------------------------------------------------------------------
@@ -284,6 +325,15 @@ public class SyncConfig implements Serializable {
         private String fenodes = "127.0.0.1:8030";
         /** Target table identifier: "database.table". For multi-table mode, set the database name only. */
         private String tableIdentifier = "";
+        /**
+         * false (default): ALL source tables are written to the single table in
+         * {@code tableIdentifier}. The job fails fast at startup if more than one
+         * source table is configured, because silently merging tables corrupts data.
+         * true: route each event to {@code {targetDatabase}.{event.table}}; the
+         * target database comes from {@code schemaSync.database} or the database
+         * part of {@code tableIdentifier}. Requires a Unique Key model per table.
+         */
+        private boolean multiTable = false;
         private String username = "root";
         private String password = "";
         /**
@@ -310,6 +360,9 @@ public class SyncConfig implements Serializable {
 
         public String getTableIdentifier() { return tableIdentifier; }
         public void setTableIdentifier(String tableIdentifier) { this.tableIdentifier = tableIdentifier; }
+
+        public boolean isMultiTable() { return multiTable; }
+        public void setMultiTable(boolean multiTable) { this.multiTable = multiTable; }
 
         public String getUsername() { return username; }
         public void setUsername(String username) { this.username = username; }

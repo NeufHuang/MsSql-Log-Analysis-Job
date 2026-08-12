@@ -31,13 +31,14 @@ mssql-log-sync/
     │   │   ├── PkExtractor.java              # 从 RowLog Contents2 提取 PK
     │   │   ├── RowFetcher.java               # PK → row image 反查接口
     │   │   ├── JdbcRowFetcher.java           # JDBC 实现
-    │   │   └── EnrichOperator.java           # KeyedProcessFunction 懒抓取算子
-    │   ├── decode/{HexUtil,TypeCodec,RowDecoder,ModifyRowDecoder}.java
-    │   ├── event/{OpType,ChangeEvent,EnrichPlan}.java
+    │   │   ├── TransactionTracker.java       # 按事务缓冲，仅提交后释放（savepoint/回滚丢弃）
+    │   │   └── EnrichOperator.java           # RichFlatMapFunction 懒抓取算子
+    │   ├── decode/{HexUtil,TypeCodec,RowDecoder,ModifyRowDecoder,SchemaDriftException}.java
+    │   ├── event/{OpType,ChangeEvent}.java   # EnrichPlan 位于 meta/TableMeta.java
     │   └── sink/
     │       ├── ConsolePrintSink.java
     │       ├── kafka/{KafkaSinkBuilder,TopicRouter}.java
-    │       ├── doris/DorisSinkBuilder.java
+    │       ├── doris/{DorisSinkBuilder,ChangeEventDorisSerializer,DorisSchemaSyncOperator}.java
     │       └── serializer/{ChangeEventSerializer,DebeziumJsonSerializer}.java
     └── resources/{application.yaml,log4j2.xml}
 ```
@@ -91,13 +92,18 @@ source:
   tables: [dbo.Orders, dbo.OrderItems]
   output:
     delete: { mode: pk-only }     # pk-only | full-row
-    update: { mode: changed-only }# changed-only | full-image (触发 enrich lazy-fetch)
+    update:
+      mode: changed-only          # changed-only | full-image（触发 enrich lazy-fetch）
+      onFetchError: fail          # fail | skip（full-image 反查失败时：任务失败 or 计数丢弃）
   retry:                          # JDBC 调用级退避（瞬时故障）
     maxAttempts: 5
     initialDelayMs: 1000
     maxDelayMs: 30000
     backoffMultiplier: 2.0
     jitterRatio: 0.2
+  transactionBuffer:              # 仅提交过滤的缓冲护栏（超限 fail-fast，防止发出未提交数据）
+    maxActiveTransactions: 1000
+    maxEventsPerTransaction: 10000
 
 sink:
   type: console                   # console | kafka | doris
@@ -109,7 +115,9 @@ sink:
     key: { strategy: pk }         # pk | table | none
   doris:
     fenodes: "fe1:8030,fe2:8030"
-    tableIdentifier: "ods.orders" # 必须是 Unique Key 模型
+    tableIdentifier: "ods.orders" # 单表模式：必须是 Unique Key 模型
+    multiTable: false             # true = 按 {targetDatabase}.{event.table} 路由；
+                                  # false + 多源表 → 启动 fail-fast 防止串表
     username: "root"
     password: ""
     labelPrefix: mssql-log-sync
@@ -119,9 +127,9 @@ sink:
     schemaSync:
       enabled: false              # 可选：通过 Doris FE MySQL/JDBC 协议做 best-effort schema 对齐
       jdbcUrl: "jdbc:mysql://fe1:9030/ods"
-      database: ""                # 空=从 tableIdentifier 解析；多表模式建议配置目标库
+      database: ""                # 空=从 tableIdentifier 解析；multiTable=true 时必须可解析目标库
       ignoreFailures: true         # 缩窄/不兼容 DDL 失败只记日志，不影响 Flink job
-      alterExistingTypes: false    # true 时尝试 MODIFY COLUMN
+      alterExistingTypes: false    # true 时尝试 MODIFY COLUMN（注意：会显著增加 FE 查询/DDL 频率）
 
 flink:
   checkpointIntervalMs: 10000
@@ -226,8 +234,9 @@ UPDATE 在 `output.update.mode=full-image` 时由 `EnrichOperator` 反查补齐�
 - **支持的类型**：`bit / tinyint / smallint / int / bigint / decimal / numeric / money / smallmoney / float / real / smalldatetime / datetime / date / time / datetime2 / datetimeoffset / uniqueidentifier / char / nchar / varchar / nvarchar / binary / varbinary（非 max）`。
 - **bit 列限制**：未实现 bit 打包，单表多个 `bit` 列会导致后续列偏移错误；多 bit 列的表请改成单 bit + tinyint。
 - **char/varchar 字符集**：用 ISO-8859-1 兜底；非 Latin1 数据请改用 `nchar/nvarchar`。
-- **DDL 不感知**：表结构变更后必须重启作业重新加载 `SchemaCache`。
+- **DDL 感知（自动刷新）**：`ALTER TABLE ADD/DROP/ALTER COLUMN`、索引构建等 DDL 事务会触发元数据自动刷新（事务名检测 + NCol 不匹配反应式重载），无需重启；DDL 事件本身不发送到正常 DML sink。
 - **复杂列偏移**：包含 row-overflow / sparse / 复杂列时可能出现 `<decode-error>` 标记，不会让作业失败。
+- **事务缓冲上限**：`source.transactionBuffer.maxActiveTransactions`（默认 1000）/ `maxEventsPerTransaction`（默认 10000）超限时作业 fail-fast（防止发出未提交数据）；超大事务请调大上限或审视事务规模。
 
 ## 设计要点（不影响源库业务）
 

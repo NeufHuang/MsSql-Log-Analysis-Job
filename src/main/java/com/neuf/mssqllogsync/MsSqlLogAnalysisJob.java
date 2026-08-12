@@ -21,6 +21,7 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -89,7 +90,7 @@ public class MsSqlLogAnalysisJob {
         int sinkParallelism = Math.max(1, fc.getSinkParallelism());
         KeyedStream<ChangeEvent, String> keyedForSink =
                 enriched.keyBy(MsSqlLogAnalysisJob::tableKey);
-        attachSink(keyedForSink, config.getSink(), sinkParallelism);
+        attachSink(keyedForSink, config.getSink(), config.getSource().getTables(), sinkParallelism);
 
         LOG.info("Submitting Flink job: MSSQL Log Analysis v3 (sink={} enrichParallelism={} sinkParallelism={})",
                 config.getSink().getType(), enrichParallelism, sinkParallelism);
@@ -168,12 +169,32 @@ public class MsSqlLogAnalysisJob {
     }
 
     /**
+     * A single-table Doris sink silently merges every source table into one
+     * target — corrupt data for multi-table sync. Fail fast unless multi-table
+     * routing is explicitly enabled.
+     */
+    private static void validateDorisTableCount(List<String> sourceTables,
+                                                SyncConfig.DorisSinkConfig doris) {
+        if (doris.isMultiTable()) return;
+        int tableCount = sourceTables == null ? 0 : sourceTables.size();
+        if (tableCount > 1) {
+            throw new IllegalStateException(
+                    "sink.doris is configured with " + tableCount + " source table(s) but "
+                            + "sink.doris.multiTable=false: all tables would be written into the single "
+                            + "target " + doris.getTableIdentifier() + ". Either set sink.doris.multiTable=true "
+                            + "(routes each event to {targetDatabase}.{table}) or restrict source.tables to one "
+                            + "table for single-table Doris sync.");
+        }
+    }
+
+    /**
      * Attach the configured sink to the keyed stream. Console sinks use the legacy
      * {@code addSink} (RichSinkFunction) API; Kafka uses the Flink 1.18 unified
      * {@link KafkaSink} via {@code sinkTo}.
      */
     private static void attachSink(KeyedStream<ChangeEvent, String> stream,
                                    SyncConfig.SinkConfig sinkCfg,
+                                   List<String> sourceTables,
                                    int sinkParallelism) {
         String type = sinkCfg.getType() == null ? "console" : sinkCfg.getType().toLowerCase();
         switch (type) {
@@ -192,6 +213,7 @@ public class MsSqlLogAnalysisJob {
                                 ? sinkCfg.getKafka().getDelivery().getSemantic() : "at-least-once");
                 return;
             case "doris":
+                validateDorisTableCount(sourceTables, sinkCfg.getDoris());
                 DorisSinkBuilder.attach(stream, sinkCfg.getDoris(), sinkParallelism);
                 LOG.info("Sink wired: doris (fenodes={}, table={}, enable2pc={}, enableDelete={})",
                         sinkCfg.getDoris().getFenodes(),

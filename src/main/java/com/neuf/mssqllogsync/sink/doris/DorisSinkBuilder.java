@@ -91,12 +91,20 @@ public final class DorisSinkBuilder {
     }
 
     private static DorisSink<ChangeEvent> buildSink(SyncConfig.DorisSinkConfig cfg) {
-        DorisOptions dorisOptions = DorisOptions.builder()
+        DorisOptions.Builder dorisOptionsBuilder = DorisOptions.builder()
                 .setFenodes(cfg.getFenodes())
-                .setTableIdentifier(cfg.getTableIdentifier())
                 .setUsername(cfg.getUsername())
-                .setPassword(cfg.getPassword())
-                .build();
+                .setPassword(cfg.getPassword());
+        if (cfg.isMultiTable()) {
+            // Multi-table mode: leave tableIdentifier empty so the connector
+            // enables multi-table load; per-record routing happens in the
+            // ChangeEventDorisSerializer via DorisRecord.of(db.table, bytes).
+            LOG.info("Doris sink in multi-table mode: routing each event to {}.{{event.table}}",
+                    targetDatabase(cfg));
+        } else {
+            dorisOptionsBuilder.setTableIdentifier(cfg.getTableIdentifier());
+        }
+        DorisOptions dorisOptions = dorisOptionsBuilder.build();
 
         Properties streamLoadProps = new Properties();
         // Mandatory for JSON format
@@ -126,7 +134,7 @@ public final class DorisSinkBuilder {
         // Use our own serializer that derives routing from ChangeEvent directly
         // instead of JsonDebeziumSchemaSerializer which re-parses a JSON string.
         DorisRecordSerializer<ChangeEvent> serializer =
-                new ChangeEventDorisSerializer(dorisOptions);
+                new ChangeEventDorisSerializer(cfg, dorisOptions);
 
         return DorisSink.<ChangeEvent>builder()
                 .setDorisReadOptions(DorisReadOptions.builder().build())
@@ -136,6 +144,24 @@ public final class DorisSinkBuilder {
                 .build();
     }
 
+    /**
+     * Database used for multi-table routing: {@code schemaSync.database} if set,
+     * else the database part of {@code tableIdentifier}. Fails fast when neither
+     * resolves, mirroring {@link ChangeEventDorisSerializer#targetDatabase()}.
+     */
+    private static String targetDatabase(SyncConfig.DorisSinkConfig cfg) {
+        SyncConfig.DorisSchemaSyncConfig sync = cfg.getSchemaSync();
+        if (sync != null && sync.getDatabase() != null && !sync.getDatabase().isBlank()) {
+            return sync.getDatabase();
+        }
+        String id = cfg.getTableIdentifier();
+        if (id != null && id.contains(".")) {
+            return id.split("\\.", 2)[0];
+        }
+        throw new IllegalArgumentException("sink.doris.multiTable=true requires a target database: "
+                + "set sink.doris.schemaSync.database or a database.table sink.doris.tableIdentifier");
+    }
+
     private static void validate(SyncConfig.DorisSinkConfig cfg) {
         if (cfg == null) {
             throw new IllegalArgumentException("sink.doris config is required");
@@ -143,7 +169,10 @@ public final class DorisSinkBuilder {
         if (cfg.getFenodes() == null || cfg.getFenodes().isEmpty()) {
             throw new IllegalArgumentException("sink.doris.fenodes is required");
         }
-        if (cfg.getTableIdentifier() == null || cfg.getTableIdentifier().isEmpty()) {
+        if (cfg.isMultiTable()) {
+            // Multi-table mode needs a resolvable target database for routing.
+            targetDatabase(cfg);
+        } else if (cfg.getTableIdentifier() == null || cfg.getTableIdentifier().isEmpty()) {
             throw new IllegalArgumentException(
                     "sink.doris.tableIdentifier is required (format: database.table)");
         }

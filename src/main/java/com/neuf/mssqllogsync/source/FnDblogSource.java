@@ -66,6 +66,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     private transient Counter connectionRetriesCounter;
     private transient Counter committedTransactionCounter;
     private transient Counter abortedTransactionCounter;
+    private transient Counter transactionBufferOverflowCounter;
     private transient Counter schemaDriftDetectedCounter;
     private transient Counter schemaRefreshSuccessCounter;
     private transient Counter schemaRefreshFailureCounter;
@@ -74,11 +75,20 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     private transient volatile int schemaGeneration;
     private transient Set<String> ddlTransactions;
 
-    private static final int MAX_ACTIVE_TRANSACTIONS = 1000;
-    private static final int MAX_EVENTS_PER_TRANSACTION = 10000;
-
     public FnDblogSource(SyncConfig config) {
         this.config = config;
+    }
+
+    /** Max active transactions before the buffer fails fast (from config). */
+    private int maxActiveTransactions() {
+        SyncConfig.TransactionBufferConfig tb = config.getSource().getTransactionBuffer();
+        return tb == null ? 1000 : tb.getMaxActiveTransactions();
+    }
+
+    /** Max buffered events per transaction before the buffer fails fast (from config). */
+    private int maxEventsPerTransaction() {
+        SyncConfig.TransactionBufferConfig tb = config.getSource().getTransactionBuffer();
+        return tb == null ? 10000 : tb.getMaxEventsPerTransaction();
     }
 
     @Override
@@ -90,7 +100,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 new ListStateDescriptor<>("fn-dblog-transaction-buffers",
                         TypeInformation.of(TransactionTracker.TransactionBuffer.class));
         transactionState = context.getOperatorStateStore().getListState(txDesc);
-        transactionTracker = new TransactionTracker(MAX_ACTIVE_TRANSACTIONS, MAX_EVENTS_PER_TRANSACTION);
+        transactionTracker = new TransactionTracker(maxActiveTransactions(), maxEventsPerTransaction());
         if (context.isRestored()) {
             for (String s : lsnState.get()) {
                 if (s != null && !s.isEmpty()) {
@@ -130,7 +140,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         schemaCache = new MetaLoader(config.getSource()).load();
         ddlTransactions = new HashSet<>();
         if (transactionTracker == null) {
-            transactionTracker = new TransactionTracker(MAX_ACTIVE_TRANSACTIONS, MAX_EVENTS_PER_TRANSACTION);
+            transactionTracker = new TransactionTracker(maxActiveTransactions(), maxEventsPerTransaction());
         }
         reader = new FnDblogJdbcReader(config.getSource(), schemaCache);
         if (lastLsn == null) {
@@ -219,6 +229,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         connectionRetriesCounter = g.counter("connectionRetries");
         committedTransactionCounter = g.counter("committedTransactions");
         abortedTransactionCounter = g.counter("abortedTransactions");
+        transactionBufferOverflowCounter = g.counter("transactionBufferOverflow");
         schemaDriftDetectedCounter = g.counter("schemaDriftDetected");
         schemaRefreshSuccessCounter = g.counter("schemaRefreshSuccess");
         schemaRefreshFailureCounter = g.counter("schemaRefreshFailure");
@@ -280,7 +291,16 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 ChangeEvent event = toEventWithSchemaRefresh(meta, row);
                 synchronized (lock) {
                     if (event != null) {
-                        transactionTracker.buffer(row.transactionId, row.currentLsn, event);
+                        try {
+                            transactionTracker.buffer(row.transactionId, row.currentLsn, event);
+                        } catch (IllegalStateException overflow) {
+                            // Fail fast per config, but count it so operators can see
+                            // how often the guard trips instead of silently looping.
+                            if (transactionBufferOverflowCounter != null) {
+                                transactionBufferOverflowCounter.inc();
+                            }
+                            throw overflow;
+                        }
                     } else {
                         if (undecodableCounter != null) undecodableCounter.inc();
                     }
@@ -633,6 +653,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
 
         LOG.warn("Skipping undecodable LOP_MODIFY_COLUMNS for {} at lsn={}: no PK for enrich and no log-decodable column image",
                 meta.fullName(), row.currentLsn);
+        if (undecodableCounter != null) undecodableCounter.inc();
         return null;
     }
 

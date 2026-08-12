@@ -124,9 +124,21 @@ public class EnrichOperator extends RichFlatMapFunction<ChangeEvent, ChangeEvent
         try {
             afterImage = rowFetcher.fetchRow(meta, pk);
         } catch (Exception ex) {
+            // Policy: fail-fast (default) lets Flink restart per its restart strategy,
+            // which replays the same event and fails again until the root cause is
+            // fixed. "skip" drops the UPDATE (counted) so one bad row cannot wedge
+            // the job; the final dataset state is then represented by a later
+            // INSERT/DELETE if one exists.
+            boolean skipOnError = config.getSource().getOutput().getUpdate() != null
+                    && "skip".equalsIgnoreCase(config.getSource().getOutput().getUpdate().getOnFetchError());
+            if (enrichFailCounter != null) enrichFailCounter.inc();
+            if (skipOnError) {
+                LOG.warn("EnrichOperator fetch failed for {}.{} pk={} lsn={} (skip-on-error): {}",
+                        event.getSchema(), event.getTable(), pk[0], event.getLsn(), ex.toString());
+                return;
+            }
             LOG.warn("EnrichOperator fetch failed for {}.{} pk={} lsn={}: {}; failing task instead of emitting raw-only UPDATE",
                     event.getSchema(), event.getTable(), pk[0], event.getLsn(), ex.toString());
-            if (enrichFailCounter != null) enrichFailCounter.inc();
             throw new IllegalStateException("Failed to fetch latest-state row for "
                     + event.getSchema() + "." + event.getTable() + " at lsn=" + event.getLsn(), ex);
         }
@@ -174,25 +186,6 @@ public class EnrichOperator extends RichFlatMapFunction<ChangeEvent, ChangeEvent
                     + event.getSchema() + "." + event.getTable() + " at lsn=" + event.getLsn(), ex);
         }
         return meta;
-    }
-
-    /**
-     * Convert a partial enrich-bound event back into the same shape the v2.x path emitted
-     * (column-level if decoded values exist, else raw). Used when enrichment cannot succeed.
-     */
-    private static ChangeEvent downgrade(ChangeEvent event) {
-        Map<String, ChangeEvent.ColumnChange> decoded = event.getChangedColumns();
-        Map<String, Object> raw = event.getRaw();
-        ChangeEvent out;
-        if (decoded != null && !decoded.isEmpty()) {
-            out = ChangeEvent.updateColumns(event.getSchema(), event.getTable(),
-                    event.getLsn(), event.getTranId(), decoded, raw);
-        } else {
-            out = ChangeEvent.updateRaw(event.getSchema(), event.getTable(),
-                    event.getLsn(), event.getTranId(), raw);
-        }
-        out.setPrimaryKey(event.getPrimaryKey());
-        return out;
     }
 
     /**
