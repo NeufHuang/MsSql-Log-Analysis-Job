@@ -46,12 +46,30 @@ public class TransactionTracker implements Serializable {
     }
 
     public void begin(String tranId, String lsn, String transactionName) {
+        begin(tranId, lsn, transactionName, -1L);
+    }
+
+    public void begin(String tranId, String lsn, String transactionName, long beginTimeMs) {
         if (isBlank(tranId)) return;
-        TransactionBuffer buffer = buffers.get(tranId);
-        if (buffer == null) return;
+        TransactionBuffer buffer = buffers.computeIfAbsent(tranId, TransactionBuffer::new);
         if (buffer.beginLsn == null) buffer.beginLsn = lsn;
+        if (buffer.beginTimeMs < 0 && beginTimeMs > 0) buffer.beginTimeMs = beginTimeMs;
         if (transactionName != null && !transactionName.isBlank()) buffer.transactionName = transactionName;
         buffer.lastLsn = lsn;
+        ensureTransactionLimit();
+    }
+
+    /** Oldest buffered transaction age in ms relative to {@code now}; -1 when no active buffers. */
+    public long oldestActiveTransactionAgeMs(long now) {
+        long oldest = Long.MAX_VALUE;
+        boolean any = false;
+        for (TransactionBuffer b : buffers.values()) {
+            if (b.beginTimeMs > 0 && b.beginTimeMs < oldest) {
+                oldest = b.beginTimeMs;
+                any = true;
+            }
+        }
+        return any ? Math.max(0, now - oldest) : -1L;
     }
 
     public void markSavepoint(String tranId, String lsn) {
@@ -132,6 +150,7 @@ public class TransactionTracker implements Serializable {
         private String transactionId;
         private String transactionName;
         private String beginLsn;
+        private long beginTimeMs = -1L;
         private String lastLsn;
         private List<ChangeEvent> events = new ArrayList<>();
         private List<Integer> savepointEventCounts = new ArrayList<>();
@@ -146,6 +165,7 @@ public class TransactionTracker implements Serializable {
             this.transactionId = other.transactionId;
             this.transactionName = other.transactionName;
             this.beginLsn = other.beginLsn;
+            this.beginTimeMs = other.beginTimeMs;
             this.lastLsn = other.lastLsn;
             this.events = new ArrayList<>(other.events);
             this.savepointEventCounts = new ArrayList<>(other.savepointEventCounts);
@@ -157,6 +177,8 @@ public class TransactionTracker implements Serializable {
         public void setTransactionName(String transactionName) { this.transactionName = transactionName; }
         public String getBeginLsn() { return beginLsn; }
         public void setBeginLsn(String beginLsn) { this.beginLsn = beginLsn; }
+        public long getBeginTimeMs() { return beginTimeMs; }
+        public void setBeginTimeMs(long beginTimeMs) { this.beginTimeMs = beginTimeMs; }
         public String getLastLsn() { return lastLsn; }
         public void setLastLsn(String lastLsn) { this.lastLsn = lastLsn; }
         public List<ChangeEvent> getEvents() { return events; }

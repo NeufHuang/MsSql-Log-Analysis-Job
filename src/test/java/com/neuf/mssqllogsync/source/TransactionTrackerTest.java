@@ -89,6 +89,51 @@ class TransactionTrackerTest {
         assertThrows(IllegalStateException.class, () -> tracker.buffer("tx2", "lsn2", insert(2)));
     }
 
+    @Test
+    void oldestActiveTransactionAgeTracksOldestBeginTime() {
+        TransactionTracker tracker = new TransactionTracker(10, 10);
+        long now = System.currentTimeMillis();
+        tracker.begin("old", "lsn0", "user_transaction", now - 10_000L);
+        tracker.buffer("old", "lsn1", insert(1));
+        tracker.begin("new", "lsn2", "user_transaction", now - 2_000L);
+        tracker.buffer("new", "lsn3", insert(2));
+
+        assertEquals(10_000L, tracker.oldestActiveTransactionAgeMs(now));
+    }
+
+    @Test
+    void oldestActiveTransactionAgeMinusOneWhenEmpty() {
+        TransactionTracker tracker = new TransactionTracker(10, 10);
+        assertEquals(-1L, tracker.oldestActiveTransactionAgeMs(System.currentTimeMillis()));
+    }
+
+    @Test
+    void oldestActiveTransactionClearsAfterCommit() {
+        TransactionTracker tracker = new TransactionTracker(10, 10);
+        long now = System.currentTimeMillis();
+        tracker.begin("tx1", "lsn0", "user_transaction", now - 5_000L);
+        tracker.buffer("tx1", "lsn1", insert(1));
+
+        assertEquals(5_000L, tracker.oldestActiveTransactionAgeMs(now));
+
+        tracker.commit("tx1");
+        assertEquals(-1L, tracker.oldestActiveTransactionAgeMs(now));
+    }
+
+    @Test
+    void beginTimeMsSurvivesSnapshotRestore() {
+        TransactionTracker tracker = new TransactionTracker(10, 10);
+        tracker.begin("tx1", "lsn0", "user_transaction", 123_456L);
+        tracker.buffer("tx1", "lsn1", insert(1));
+
+        TransactionTracker restored = new TransactionTracker(10, 10);
+        restored.restore(tracker.snapshot());
+
+        // beginTimeMs (123456) must survive snapshot/restore so the age is computed
+        // correctly after recovery: now - begin = 30000.
+        assertEquals(30_000L, restored.oldestActiveTransactionAgeMs(123_456L + 30_000L));
+    }
+
     private static ChangeEvent insert(int id) {
         LinkedHashMap<String, Object> row = new LinkedHashMap<>();
         row.put("Id", id);

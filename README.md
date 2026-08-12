@@ -219,6 +219,7 @@ UPDATE 在 `output.update.mode=full-image` 时由 `EnrichOperator` 反查补齐�
 | `sourceBatchFull` | Gauge\<Integer\> | 最近一次拉取是否满载（1=仍有积压待消费，0=已追平） |
 | `activeTransactions` | Gauge\<Integer\> | 当前缓冲中的活跃事务数 |
 | `bufferedTransactionEvents` | Gauge\<Integer\> | 当前缓冲的事件总数 |
+| `oldestActiveTransactionAgeMs` | Gauge\<Long\> | 最老未提交事务的年龄 (ms)，用于长事务告警；`-1`=无活跃事务 |
 
 ### `mssql.enrich.*`（EnrichOperator）
 

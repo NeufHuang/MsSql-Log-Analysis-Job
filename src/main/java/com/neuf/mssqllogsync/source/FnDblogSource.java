@@ -77,6 +77,8 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     private transient volatile long lastEndToEndLatencyMs = -1L;
     /** True when the most recent fetch was capped at batchSize (more rows pending). */
     private transient volatile boolean sourceBatchFull;
+    /** Age (ms) of the oldest active buffered transaction; -1 when none. */
+    private transient volatile long oldestActiveTransactionAgeMs = -1L;
     private transient Set<String> ddlTransactions;
 
     public FnDblogSource(SyncConfig config) {
@@ -255,6 +257,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         g.gauge("sourceBatchFull", (Gauge<Integer>) () -> sourceBatchFull ? 1 : 0);
         g.gauge("activeTransactions", (Gauge<Integer>) () -> transactionTracker == null ? 0 : transactionTracker.activeTransactions());
         g.gauge("bufferedTransactionEvents", (Gauge<Integer>) () -> transactionTracker == null ? 0 : transactionTracker.bufferedEvents());
+        g.gauge("oldestActiveTransactionAgeMs", (Gauge<Long>) () -> oldestActiveTransactionAgeMs);
         g.gauge("schemaGeneration", (Gauge<Integer>) () -> schemaGeneration);
     }
 
@@ -277,6 +280,10 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
             // cursor: the source is still catching up. Zero when caught up (idle).
             sourceBatchFull = !batch.isEmpty()
                     && batch.size() >= config.getSource().getBatchSize();
+            // Surface the oldest active buffered transaction's age so operators can
+            // alert on long-running (uncommitted) source transactions.
+            oldestActiveTransactionAgeMs = transactionTracker.oldestActiveTransactionAgeMs(
+                    System.currentTimeMillis());
 
             if (batch.isEmpty()) {
                 sleepInterruptibly(config.getSource().getPollIntervalMs());
@@ -336,7 +343,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     private void handleTransactionControl(FnDblogJdbcReader.LogRow row, SourceContext<ChangeEvent> ctx) {
         switch (row.operation) {
             case "LOP_BEGIN_XACT":
-                transactionTracker.begin(row.transactionId, row.currentLsn, row.transactionName);
+                transactionTracker.begin(row.transactionId, row.currentLsn, row.transactionName, row.beginTimeMs);
                 if (isDdlTransaction(row.transactionName) && row.transactionId != null) {
                     ddlTransactions.add(row.transactionId);
                     LOG.info("Observed DDL transaction {} name={} at lsn={}",
