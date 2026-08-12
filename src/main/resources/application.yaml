@@ -20,6 +20,9 @@ source:
       mode: changed-only     # changed-only | full-image (full-image triggers EnrichOperator lazy-fetch)
       # full-image 模式下 EnrichOperator 反查失败策略：fail（默认，任务失败由 Flink 重启策略处理）| skip（计数并丢弃该 UPDATE）
       onFetchError: fail
+      # changed-only 模式下，若表含变长列（nvarchar/varchar/decimal 等），其 UPDATE 切片无法完整解码，
+      # 自动升级为反查补齐变长列值，避免丢列。true(默认) | false(保持纯 changed-only，变长列记为 partial/丢弃)
+      autoEnrichVarColumns: true
   # Per-call retry for transient JDBC failures (connection reset, login timeout, etc.).
   # Sits BELOW Flink's restart strategy: if all attempts fail the exception bubbles up
   # and Flink restarts the task per its restartStrategy.

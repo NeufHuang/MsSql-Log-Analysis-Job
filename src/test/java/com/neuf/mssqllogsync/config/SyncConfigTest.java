@@ -29,6 +29,24 @@ class SyncConfigTest {
     }
 
     @Test
+    void autoEnrichVarColumnsDefaultsTrue() {
+        SyncConfig cfg = parse("source:\n  jdbcUrl: jdbc:sqlserver://h:1433;databaseName=d\n");
+        org.junit.jupiter.api.Assertions.assertTrue(
+                cfg.getSource().getOutput().getUpdate().isAutoEnrichVarColumns());
+    }
+
+    @Test
+    void autoEnrichVarColumnsOverrideFromYaml() {
+        SyncConfig cfg = parse("source:\n"
+                + "  jdbcUrl: jdbc:sqlserver://h:1433;databaseName=d\n"
+                + "  output:\n"
+                + "    update:\n"
+                + "      autoEnrichVarColumns: false\n");
+        org.junit.jupiter.api.Assertions.assertFalse(
+                cfg.getSource().getOutput().getUpdate().isAutoEnrichVarColumns());
+    }
+
+    @Test
     void transactionBufferDefaultsAreSane() {
         SyncConfig cfg = parse("source:\n  jdbcUrl: jdbc:sqlserver://h:1433;databaseName=d\n");
         SyncConfig.TransactionBufferConfig tb = cfg.getSource().getTransactionBuffer();

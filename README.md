@@ -110,6 +110,9 @@ source:
     update:
       mode: changed-only          # changed-only | full-image（触发 enrich lazy-fetch）
       onFetchError: fail          # fail | skip（full-image 反查失败时：任务失败 or 计数丢弃）
+      autoEnrichVarColumns: true  # true(默认)：changed-only 下含变长列的表 UPDATE 自动反查补齐
+                                 #   （nvarchar/varchar/decimal 等变长列的切片无法直接解码）；
+                                 #   false：保持纯 changed-only，变长列记为 partial/丢弃
   retry:                          # JDBC 调用级退避（瞬时故障）
     maxAttempts: 5
     initialDelayMs: 1000
@@ -263,6 +266,18 @@ UPDATE 在 `output.update.mode=full-image` 时由 `EnrichOperator` 反查补齐�
 - **Trigger 副作用**：AFTER 触发器写入的审计/衍生表会作为正常事件发出（与触发它的业务事件同事务，同时提交）。
 - **FK 级联删除**：子表级联删除作为独立的 child DELETE 事件发出。
 - **delete.mode=pk-only**：DELETE 事件只含主键字段（默认）。
+
+## 变长列 UPDATE 解码说明
+
+SQL Server 的 `LOP_MODIFY_ROW` 对 UPDATE 只记录**发生变化的字节切片**（`RowLog Contents 0/1` + `Offset in Row`），该切片**不含变长区（nvarchar/varchar/decimal 等）的偏移表**。因此对含变长列的表，纯 `changed-only` 直接解码**无法把切片归属到具体变长列**（只能解出同一切片内的固定长度列，如 int/datetime/money）。
+
+处理策略（`source.output.update`）：
+
+- **`full-image`**：UPDATE 一律经 `EnrichOperator` 按主键反查当前行，补齐全部列（含变长列）。最完整，但每次 UPDATE 一次源库查询。
+- **`changed-only` + `autoEnrichVarColumns: true`（默认）**：固定长度列直接解码；**含变长列的表**其 UPDATE 自动升级为反查补齐变长列值，避免丢列。
+- **`changed-only` + `autoEnrichVarColumns: false`**：纯直接解码，变长列记为 partial 或丢弃（适合只关心固定长度列、且表无变长列的场景）。
+
+> 结论：**报表场景默认配置（changed-only + autoEnrichVarColumns=true）即可正确处理含变长列的 UPDATE**；无变长列的表（纯 int/datetime 等）可直接解码，不触发反查。
 
 ## 已知限制
 

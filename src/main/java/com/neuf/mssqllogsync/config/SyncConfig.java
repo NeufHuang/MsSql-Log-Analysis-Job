@@ -193,11 +193,23 @@ public class SyncConfig implements Serializable {
          * INSERT/DELETE to represent the final dataset state. No dead-letter yet.
          */
         private String onFetchError = "fail";
+        /**
+         * When update.mode=changed-only but a table has variable-length columns
+         * (nvarchar/varchar/decimal/...), the raw UPDATE slice cannot be fully decoded
+         * into per-column before/after pairs (the variable-area offset table is outside
+         * the slice). Setting this true (default) routes such UPDATEs through
+         * {@code EnrichOperator} lazy-fetch anyway, so variable-length column values
+         * are not silently lost. Set false to keep pure changed-only decoding (those
+         * columns appear as partials / are dropped).
+         */
+        private boolean autoEnrichVarColumns = true;
 
         public String getMode() { return mode; }
         public void setMode(String mode) { this.mode = mode; }
         public String getOnFetchError() { return onFetchError; }
         public void setOnFetchError(String onFetchError) { this.onFetchError = onFetchError; }
+        public boolean isAutoEnrichVarColumns() { return autoEnrichVarColumns; }
+        public void setAutoEnrichVarColumns(boolean autoEnrichVarColumns) { this.autoEnrichVarColumns = autoEnrichVarColumns; }
     }
 
     // ----------------------------------------------------------------------

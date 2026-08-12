@@ -54,6 +54,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     // Resolved at open() time from config; cached for hot path.
     private transient boolean deletePkOnly;
     private transient boolean updateFullImageRequested;
+    private transient boolean autoEnrichVarColumns;
 
     // ---- Flink Metrics (initialised in open) ----
     private transient Counter insertCounter;
@@ -216,9 +217,11 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         if (updateMode != null && !updateFullImageRequested && !"changed-only".equalsIgnoreCase(updateMode)) {
             LOG.warn("Unknown source.output.update.mode='{}'; falling back to changed-only", updateMode);
         }
-        LOG.info("Output modes resolved: delete={} update={}",
+        autoEnrichVarColumns = updateCfg == null || updateCfg.isAutoEnrichVarColumns();
+        LOG.info("Output modes resolved: delete={} update={} autoEnrichVarColumns={}",
                 deletePkOnly ? "pk-only" : "full-row",
-                updateFullImageRequested ? "full-image" : "changed-only");
+                updateFullImageRequested ? "full-image" : "changed-only",
+                autoEnrichVarColumns);
     }
 
     /** One-line per-table summary so operators can see what enrich would be needed. */
@@ -623,6 +626,19 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         }
     }
 
+    /**
+     * Whether an UPDATE of this table should be routed through EnrichOperator lazy-fetch.
+     * True when full-image mode is on, OR autoEnrichVarColumns is enabled and the table
+     * has variable-length columns whose raw slice cannot be fully decoded (the variable
+     * area offset table is outside the LOP_MODIFY_ROW slice).
+     */
+    private boolean shouldEnrichUpdate(TableMeta meta) {
+        if (updateFullImageRequested) return true;
+        return autoEnrichVarColumns
+                && meta.getEnrichPlan() != null
+                && meta.getEnrichPlan().updateMayBePartial;
+    }
+
     private ChangeEvent handleModifyRow(TableMeta meta, FnDblogJdbcReader.LogRow row) {
         ModifyRowDecoder.Result r = ModifyRowDecoder.analyze(
                 meta, row.offsetInRow, row.rowLogContents0, row.rowLogContents1);
@@ -641,8 +657,9 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
             raw.put("partialColumns", arr);
         }
 
-        // v3 full-image: emit a partial event for the downstream EnrichOperator to complete.
-        if (updateFullImageRequested && meta.hasPrimaryKey()) {
+        // v3 full-image (or auto-enrich of variable-length columns): emit a partial event
+        // for the downstream EnrichOperator to complete by lazy-fetching the row.
+        if (shouldEnrichUpdate(meta) && meta.hasPrimaryKey()) {
             Object[] pk = PkExtractor.extract(meta, row.rowLogContents2);
             if (pk != null) {
                 raw.put("schemaColumnCount", meta.getColumnCount());
@@ -678,8 +695,9 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     private ChangeEvent handleModifyColumns(TableMeta meta, FnDblogJdbcReader.LogRow row) {
         Map<String, Object> raw = buildUpdateRaw(row);
 
-        // v3 full-image: emit partial event; EnrichOperator will fetch after-image (before stays null).
-        if (updateFullImageRequested && meta.hasPrimaryKey()) {
+        // v3 full-image (or auto-enrich of variable-length columns): emit partial event;
+        // EnrichOperator will fetch after-image (before stays null).
+        if (shouldEnrichUpdate(meta) && meta.hasPrimaryKey()) {
             Object[] pk = PkExtractor.extract(meta, row.rowLogContents2);
             if (pk != null) {
                 raw.put("schemaColumnCount", meta.getColumnCount());
