@@ -82,10 +82,15 @@ public final class RowDecoder {
         int ncol = HexUtil.readU16LE(row, ncolOff);
         int effectiveCols = ncol;
         if (ncol != meta.getColumnCount()) {
-            if (allowTrailingExtraColumns && ncol > meta.getColumnCount()) {
-                LOG.warn("Row has {} cols but refreshed metadata has {} for table {}; decoding known leading columns only",
+            if (allowTrailingExtraColumns) {
+                // Tolerate BOTH directions when a refresh has already happened:
+                //  - ncol > meta: row was written after ADD COLUMN but metadata is stale
+                //  - ncol < meta: row was written BEFORE ADD COLUMN (old log record), the
+                //    current metadata has more columns. Decode the present leading columns
+                //    and leave the rest null rather than fail-and-restart-loop forever.
+                LOG.warn("Row has {} cols but refreshed metadata has {} for table {}; decoding known columns only",
                         ncol, meta.getColumnCount(), meta.fullName());
-                effectiveCols = meta.getColumnCount();
+                effectiveCols = Math.min(ncol, meta.getColumnCount());
             } else {
                 throw new SchemaDriftException(meta.fullName(), meta.getColumnCount(), ncol);
             }

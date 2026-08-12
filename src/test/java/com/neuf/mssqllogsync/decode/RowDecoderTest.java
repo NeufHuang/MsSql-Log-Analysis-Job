@@ -73,6 +73,33 @@ class RowDecoderTest {
         assertThrows(SchemaDriftException.class, () -> RowDecoder.decode(meta, row));
     }
 
+    /**
+     * A row written BEFORE ALTER TABLE ADD COLUMN has fewer columns than the
+     * current metadata. After a schema refresh the source decodes such a legacy
+     * record leniently (present leading columns decoded, missing ones null)
+     * instead of throwing SchemaDrift and looping on restart forever.
+     */
+    @Test
+    void toleratesLegacyRowWithFewerColumnsAfterRefresh() {
+        TableMeta meta = table(List.of(
+                fixed(1, "Id", "int", 56, 0, 4),
+                var(2, "Name", "nvarchar", 231, 100, 0, true, null),
+                var(3, "Extra", "nvarchar", 231, 80, 1, true, null)
+        ));
+        // 2-column row (pre-ADD) against 3-column metadata.
+        byte[] row = row(new byte[] {42, 0, 0, 0}, 2, new byte[] {0},
+                "alice".getBytes(StandardCharsets.UTF_16LE));
+
+        Map<String, Object> decoded = RowDecoder.decodeAllowingTrailingExtraColumns(meta, row);
+
+        assertEquals(42, decoded.get("Id"));
+        assertEquals("alice", decoded.get("Name"));
+        assertNull(decoded.get("Extra"));
+
+        // Strict decode still fails fast on the mismatch.
+        assertThrows(SchemaDriftException.class, () -> RowDecoder.decode(meta, row));
+    }
+
     @Test
     void returnsNullForTruncatedRows() {
         TableMeta meta = table(List.of(fixed(1, "Id", "int", 56, 0, 4)));

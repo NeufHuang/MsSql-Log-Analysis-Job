@@ -233,10 +233,29 @@ UPDATE 在 `output.update.mode=full-image` 时由 `EnrichOperator` 反查补齐�
 - **支持的表**：堆 / 聚集索引，**未启用行或页压缩**，无 LOB / sparse / computed / column set / columnstore。
 - **支持的类型**：`bit / tinyint / smallint / int / bigint / decimal / numeric / money / smallmoney / float / real / smalldatetime / datetime / date / time / datetime2 / datetimeoffset / uniqueidentifier / char / nchar / varchar / nvarchar / binary / varbinary（非 max）`。
 - **bit 列限制**：未实现 bit 打包，单表多个 `bit` 列会导致后续列偏移错误；多 bit 列的表请改成单 bit + tinyint。
-- **char/varchar 字符集**：用 ISO-8859-1 兜底；非 Latin1 数据请改用 `nchar/nvarchar`。
-- **DDL 感知（自动刷新）**：`ALTER TABLE ADD/DROP/ALTER COLUMN`、索引构建等 DDL 事务会触发元数据自动刷新（事务名检测 + NCol 不匹配反应式重载），无需重启；DDL 事件本身不发送到正常 DML sink。
+- **char/varchar 字符集**：`char/varchar` 用 ISO-8859-1 兜底；非 Latin1 数据请改用 `nchar/nvarchar`。`nchar/nvarchar` 按 UTF-16LE 正确解码（含中文等非 Latin1，Docker 实测 `中文`/`nv中文` 均正确）。
+- **DDL 感知（自动刷新）**：`ALTER TABLE ADD/DROP/ALTER COLUMN`、索引构建等 DDL 事务会触发元数据自动刷新（事务名检测 + NCol 不匹配反应式重载），无需重启；DDL 事件本身不发送到正常 DML sink。冷启动/恢复时消费 ADD COLUMN 前的历史记录也能宽容解码（缺失列填 null），不会重启循环。
 - **复杂列偏移**：包含 row-overflow / sparse / 复杂列时可能出现 `<decode-error>` 标记，不会让作业失败。
 - **事务缓冲上限**：`source.transactionBuffer.maxActiveTransactions`（默认 1000）/ `maxEventsPerTransaction`（默认 10000）超限时作业 fail-fast（防止发出未提交数据）；超大事务请调大上限或审视事务规模。
+
+## Docker 本地验证
+
+可用 `docker compose`（见 `~/mssql/docker-compose.yml`）拉起 SQL Server 2019 实测解析行为：
+
+```bash
+cd ~/mssql && docker compose up -d          # SQL Server 2019 on 1433, sa/Test@123456
+docker cp init-test.sql mssql-2019:/tmp/init.sql
+docker exec mssql-2019 /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P 'Test@123456' -i /tmp/init.sql
+```
+
+实测结果（2026-08-12，SQL Server 2019 CU32）：
+
+| 场景 | 结果 |
+|---|---|
+| savepoint 回滚 | ✅ 仅发已提交部分（616160/616162）；savepoint 与整事务回滚均被抑制 |
+| DDL ADD COLUMN + 历史记录 | ✅ 新增列正确补齐；修复了冷启动无限重启 bug |
+| 类型矩阵 | ✅ money/datetime/smalldatetime/datetime2(7)/datetimeoffset/bit NULL 全部正确 |
+| nchar/nvarchar 中文 | ✅ UTF-16LE 正确解码 |
 
 ## 设计要点（不影响源库业务）
 

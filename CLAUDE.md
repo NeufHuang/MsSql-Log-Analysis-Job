@@ -114,7 +114,7 @@ That document contains the current evidence report, reproduction contexts, sever
 Highest priority known issues:
 
 Rolled-back operations are emitted as committed CDC events, including full rollback and savepoint rollback. → Violates constraint #1.
-→ **Fixed (2026-06-16+)**: TransactionTracker buffers row events by transaction and emits only on commit/prep; full abort and savepoint rollback drop buffered events. Covered by TransactionTrackerTest and live replay (baseId=616160/717170). Savepoint detection remains heuristic (LCX_MARK_AS_GHOST compensation rows) — revalidate against real fn_dblog shapes before relying on edge-case savepoint semantics.
+→ **Fixed (2026-06-16+) + Docker verified (2026-08-12)**: TransactionTracker buffers row events by transaction and emits only on commit/prep; full abort and savepoint rollback drop buffered events. Covered by TransactionTrackerTest + SQL Server 2019 Docker replay (transaction 0000:0000033e: `Dropped 2 buffered event(s) for savepoint compensation`, only committed 616160/616162 emitted, rolled-back 616161/616163 suppressed). Savepoint detection uses LCX_MARK_AS_GHOST compensation heuristics — validated on this SQL Server 2019 shape; exotic versions/log shapes may still need revalidation.
 
 UPDATE full-image enrichment reads the current row after later updates/deletes, so events can collapse to final state or downgrade to raw partial records. → Violates constraint #3.
 → **Accepted for latest-state contract**: current-row lazy fetch is the documented warehouse behavior for PK-upsert sinks; missing-row UPDATEs are skipped (counted) instead of downgraded to raw-only CDC. onFetchError=fail|skip selects fetch-failure policy. Not suitable for strict CDC/audit.
@@ -139,7 +139,7 @@ No-PK table UPDATE/upsert semantics are unsafe.
 
 Preferred repair order (aligned with synchronization constraints):
 
-Transaction filtering: buffer/correlate transaction records and emit only committed row changes; handle savepoint rollback. → Done (unit + live verified); revalidate savepoint heuristics on real log shapes.
+Transaction filtering: buffer/correlate transaction records and emit only committed row changes; handle savepoint rollback. → Done (unit + SQL Server 2019 Docker verified); compensation heuristic validated on this version.
 
 UPDATE semantics: stop treating current-row lazy fetch as event-time truth. → Documented as latest-state contract; missing-row UPDATEs skipped, fetch failures fail-fast or skip via onFetchError.
 
