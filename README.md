@@ -82,6 +82,18 @@ docker run --rm --network host \
 
 生产环境用 Flink Standalone / K8s 时，以该镜像作为 JobManager / TaskManager 镜像，作业 jar 已内置在 `/opt/flink/usrlib/`。镜像不含 DB 凭据，配置通过 volume 挂载。
 
+## 加表指南
+
+新增一张需要同步的表，两种方式：
+
+1. **精确表名**：在 `source.tables` 追加 `schema.table`。
+2. **通配符（推荐）**：用 `schema.prefix*` 或 `schema.*` 一次纳入一族表，之后建新表无需改配置。
+
+加表后**重启 job 生效**。**重启不丢同步位置**（已验证）：
+- checkpoint 只存 `lastLsn` + 事务缓冲，**不含表集合**；
+- 重启时重新加载全部表元数据（含新表），新旧表都从 checkpoint 的 `lastLsn` 继续；
+- **新表从当前同步位置开始，历史数据不补**（latest-state 语义，仅同步之后的新增变更）。
+
 ## 部署要点
 
 1. **Checkpoint 必须落盘**：生产环境务必设置 `flink.checkpointStorageDir`（如 `file:///var/lib/mssql-log-sync/checkpoints` 或 `hdfs://...` / `s3://...`），否则 JobManager 重启会从当前最大 LSN 起步，造成漏拉。
@@ -104,6 +116,9 @@ source:
   pollIntervalMs: 2000
   batchSize: 1000
   startLsn: null                  # null = 从当前最大 LSN 起步
+  # tables 支持精确表名与通配符（前缀匹配）。通配符启动时展开为匹配的用户表，
+  # 自动排除 sys/INFORMATION_SCHEMA/guest 系统 schema。例：dbo.Orders 精确；
+  # dbo.Order* 前缀匹配；dbo.* 整模式。注意：加表后需重启生效（重启不丢 checkpoint）。
   tables: [dbo.Orders, dbo.OrderItems]
   output:
     delete: { mode: pk-only }     # pk-only | full-row

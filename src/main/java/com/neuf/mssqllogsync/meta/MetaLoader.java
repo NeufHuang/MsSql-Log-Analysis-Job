@@ -72,6 +72,19 @@ public final class MetaLoader {
         try (Connection conn = DriverManager.getConnection(
                 config.getJdbcUrl(), config.getUsername(), config.getPassword())) {
             for (String fq : config.getTables()) {
+                if (fq == null || fq.isBlank()) continue;
+                if (fq.indexOf('*') >= 0) {
+                    // Wildcard entry (e.g. "sales.*"): expand to every matching user table,
+                    // skipping system schemas, then load each.
+                    for (String[] resolved : expandWildcards(conn, fq)) {
+                        TableMeta meta = loadTable(conn, resolved[0], resolved[1]);
+                        if (meta != null) {
+                            cache.add(meta);
+                            logLoadedMeta("Loaded meta", meta);
+                        }
+                    }
+                    continue;
+                }
                 String[] parts = splitTableName(fq);
                 if (parts == null) {
                     LOG.warn("Skip malformed table name (must be schema.table): {}", fq);
@@ -88,6 +101,45 @@ public final class MetaLoader {
             throw new IllegalStateException("No tables resolved from whitelist; check schema.table names and permissions.");
         }
         return cache;
+    }
+
+    /**
+     * Expand a wildcard table entry ("schema.prefix*" or "schema.*") into concrete
+     * (schema, table) pairs by querying sys.tables. Only user tables in non-system
+     * schemas are returned; system schemas (sys/INFORMATION_SCHEMA/guest) are excluded.
+     * If the entry has no dot (malformed) an empty list is returned so nothing matches.
+     */
+    private java.util.List<String[]> expandWildcards(Connection conn, String fq) throws SQLException {
+        java.util.List<String[]> out = new java.util.ArrayList<>();
+        int dot = fq.indexOf('.');
+        if (dot < 0) {
+            LOG.warn("Wildcard table entry must be schema.prefix*: {}", fq);
+            return out;
+        }
+        String schema = fq.substring(0, dot);
+        String pattern = fq.substring(dot + 1);          // e.g. "orders*" or "*"
+        String like = pattern.replace("*", "%");
+        String sql =
+                "SELECT s.name, o.name FROM sys.tables o " +
+                "JOIN sys.schemas s ON o.schema_id = s.schema_id " +
+                "WHERE s.name = ? AND o.name LIKE ? " +
+                "  AND s.name NOT IN ('sys','INFORMATION_SCHEMA','guest') " +
+                "ORDER BY o.name";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, schema);
+            ps.setString(2, like);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(new String[] {rs.getString(1), rs.getString(2)});
+                }
+            }
+        }
+        if (out.isEmpty()) {
+            LOG.warn("Wildcard '{}' matched no user tables in schema '{}'", fq, schema);
+        } else {
+            LOG.info("Wildcard '{}' expanded to {} table(s)", fq, out.size());
+        }
+        return out;
     }
 
     public TableMeta loadTable(String fullName) throws SQLException {
