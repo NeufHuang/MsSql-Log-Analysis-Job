@@ -59,6 +59,11 @@ public final class TypeCodec {
                 return dt.toString();
             }
             case "datetime": {
+                // Physical row layout: 4-byte ticks of 1/300 s since midnight FIRST,
+                // then 4-byte days since 1900-01-01 (both little-endian). Verified
+                // against real rows: 5578BB00 A4B40000 -> ticks=12286037 (=11:22:33.456),
+                // days=46244. Note: ticks is quantized to 1/300 s, so a value stored
+                // as .123 displays as .123333... (the true 1/300-grid value).
                 long ticks = ((long) HexUtil.readI32LE(buf, off)) & 0xFFFFFFFFL;
                 int days  = HexUtil.readI32LE(buf, off + 4);
                 long nanos = ticks * 10_000_000L / 3L;

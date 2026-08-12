@@ -32,6 +32,8 @@ class TypeCodecTest {
     void decodesDateTimeWithTimeTicksBeforeDays() {
         ColumnMeta col = col("CreatedAt", "datetime", 61, 8, 23, 3);
         LocalDateTime expected = LocalDateTime.of(2026, 6, 16, 12, 34, 56, 790_000_000);
+        // Physical row layout: 4-byte ticks of 1/300 s since midnight FIRST,
+        // then 4-byte days since 1900-01-01.
         int ticks = (int) (LocalTime.from(expected).toNanoOfDay() * 300L / 1_000_000_000L);
         int days = (int) (LocalDate.from(expected).toEpochDay() - LocalDate.of(1900, 1, 1).toEpochDay());
         byte[] bytes = concat(le32(ticks), le32(days));
