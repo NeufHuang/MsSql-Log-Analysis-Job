@@ -116,6 +116,12 @@ sink:
     enable2pc: true
     enableDelete: true
     streamLoadProps: {}           # 例如 max_filter_ratio: "0.1"
+    schemaSync:
+      enabled: false              # 可选：通过 Doris FE MySQL/JDBC 协议做 best-effort schema 对齐
+      jdbcUrl: "jdbc:mysql://fe1:9030/ods"
+      database: ""                # 空=从 tableIdentifier 解析；多表模式建议配置目标库
+      ignoreFailures: true         # 缩窄/不兼容 DDL 失败只记日志，不影响 Flink job
+      alterExistingTypes: false    # true 时尝试 MODIFY COLUMN
 
 flink:
   checkpointIntervalMs: 10000

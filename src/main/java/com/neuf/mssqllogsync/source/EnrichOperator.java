@@ -26,9 +26,9 @@ import java.util.Map;
  * per-table ordering. INSERT / DELETE events and pre-decoded UPDATE events
  * (changed-only mode) are passed through untouched.
  *
- * <p>Failure semantics mirror the previous in-source behaviour: on enrichment failure
- * the event is downgraded to the partial form (changedColumns + raw) instead of being
- * dropped, so the LSN cursor advances and a downstream sink still observes the change.
+ * <p>For warehouse latest-state synchronization, a missing current row means a later
+ * DELETE likely already represents the final dataset state. Such UPDATEs are skipped
+ * instead of being downgraded into raw-only normal CDC events.
  */
 public class EnrichOperator extends RichFlatMapFunction<ChangeEvent, ChangeEvent> {
 
@@ -44,28 +44,45 @@ public class EnrichOperator extends RichFlatMapFunction<ChangeEvent, ChangeEvent
     private transient Counter enrichFailCounter;
     private transient Counter passThroughCounter;
     private transient Counter connectionRetriesCounter;
+    private transient Counter missingRowSkippedCounter;
 
     public EnrichOperator(SyncConfig config) {
         this.config = config;
     }
 
+    EnrichOperator(SyncConfig config, SchemaCache schemaCache, RowFetcher rowFetcher) {
+        this.config = config;
+        this.schemaCache = schemaCache;
+        this.rowFetcher = rowFetcher;
+    }
+
     @Override
     public void open(Configuration parameters) throws Exception {
         super.open(parameters);
-        schemaCache = new MetaLoader(config.getSource()).load();
-        JdbcRowFetcher jdbc = new JdbcRowFetcher(config.getSource());
-        rowFetcher = jdbc;
+        if (schemaCache == null) {
+            schemaCache = new MetaLoader(config.getSource()).load();
+        }
+        JdbcRowFetcher jdbc = null;
+        if (rowFetcher == null) {
+            jdbc = new JdbcRowFetcher(config.getSource());
+            rowFetcher = jdbc;
+        } else if (rowFetcher instanceof JdbcRowFetcher) {
+            jdbc = (JdbcRowFetcher) rowFetcher;
+        }
 
         MetricGroup g = getRuntimeContext().getMetricGroup().addGroup("mssql").addGroup("enrich");
         enrichedCounter = g.counter("enrichedRows");
         enrichFailCounter = g.counter("enrichFail");
         passThroughCounter = g.counter("passThrough");
         connectionRetriesCounter = g.counter("connectionRetries");
+        missingRowSkippedCounter = g.counter("missingRowSkipped");
 
         java.util.function.IntConsumer onRetry = attempt -> {
             if (connectionRetriesCounter != null) connectionRetriesCounter.inc();
         };
-        jdbc.setRetryCounter(onRetry);
+        if (jdbc != null) {
+            jdbc.setRetryCounter(onRetry);
+        }
 
         int subtask = getRuntimeContext().getIndexOfThisSubtask();
         int parallelism = getRuntimeContext().getNumberOfParallelSubtasks();
@@ -84,40 +101,43 @@ public class EnrichOperator extends RichFlatMapFunction<ChangeEvent, ChangeEvent
         }
 
         TableMeta meta = schemaCache.findByFullName(event.getSchema(), event.getTable());
+        meta = refreshStaleMeta(meta, event);
         if (meta == null || !meta.hasPrimaryKey()) {
-            LOG.warn("EnrichOperator cannot locate meta or PK for {}.{} (lsn={}); passing through partial event",
+            LOG.warn("EnrichOperator cannot locate meta or PK for {}.{} (lsn={}); skipping UPDATE in latest-state mode",
                     event.getSchema(), event.getTable(), event.getLsn());
             if (enrichFailCounter != null) enrichFailCounter.inc();
-            out.collect(downgrade(event));
             return;
         }
 
         Object[] pk = event.getPkValuesForEnrich();
 
         if (pk == null || pk.length == 0) {
-            LOG.warn("EnrichOperator: null or empty PK values for {}.{} (lsn={}); passing through partial event",
+            LOG.warn("EnrichOperator: null or empty PK values for {}.{} (lsn={}); skipping UPDATE in latest-state mode",
                     event.getSchema(), event.getTable(), event.getLsn());
             if (enrichFailCounter != null) enrichFailCounter.inc();
-            out.collect(downgrade(event));
             return;
         }
         Map<String, Object> afterImage;
+        // Lazy fetch reads the current table state, not the event-time row image. It
+        // remains unsafe for strict before/after UPDATE semantics until replaced by
+        // log-based reconstruction or an explicit unsupported/dead-letter path.
         try {
             afterImage = rowFetcher.fetchRow(meta, pk);
         } catch (Exception ex) {
-            LOG.warn("EnrichOperator fetch failed for {}.{} pk={} lsn={}: {}",
+            LOG.warn("EnrichOperator fetch failed for {}.{} pk={} lsn={}: {}; failing task instead of emitting raw-only UPDATE",
                     event.getSchema(), event.getTable(), pk[0], event.getLsn(), ex.toString());
             if (enrichFailCounter != null) enrichFailCounter.inc();
-            out.collect(downgrade(event));
-            return;
+            throw new IllegalStateException("Failed to fetch latest-state row for "
+                    + event.getSchema() + "." + event.getTable() + " at lsn=" + event.getLsn(), ex);
         }
 
         if (afterImage == null) {
-            // Row was deleted between log event and fetch — downgrade and let sink decide.
-            LOG.info("EnrichOperator: row for {}.{} pk={} no longer present at lsn={}, downgrading",
+            // Latest-state mode: a later DELETE already represents the final target state.
+            // Do not emit raw-only UPDATE fragments as normal warehouse change events.
+            LOG.info("EnrichOperator: row for {}.{} pk={} no longer present at lsn={}, skipping UPDATE in latest-state mode",
                     event.getSchema(), event.getTable(), pk[0], event.getLsn());
             if (enrichFailCounter != null) enrichFailCounter.inc();
-            out.collect(downgrade(event));
+            if (missingRowSkippedCounter != null) missingRowSkippedCounter.inc();
             return;
         }
 
@@ -131,6 +151,29 @@ public class EnrichOperator extends RichFlatMapFunction<ChangeEvent, ChangeEvent
                 : PkExtractor.fromRowMap(meta, afterImage));
         if (enrichedCounter != null) enrichedCounter.inc();
         out.collect(enriched);
+    }
+
+    private TableMeta refreshStaleMeta(TableMeta meta, ChangeEvent event) {
+        Object count = event.getRaw() == null ? null : event.getRaw().get("schemaColumnCount");
+        if (!(count instanceof Number)) return meta;
+        int sourceColumnCount = ((Number) count).intValue();
+        if (meta != null && meta.getColumnCount() == sourceColumnCount) return meta;
+        try {
+            TableMeta refreshed = new MetaLoader(config.getSource()).loadTable(event.getSchema() + "." + event.getTable());
+            if (refreshed != null) {
+                schemaCache.replace(refreshed);
+                if (rowFetcher instanceof JdbcRowFetcher) {
+                    ((JdbcRowFetcher) rowFetcher).invalidateTable(refreshed.fullName());
+                }
+                LOG.warn("EnrichOperator refreshed schema for {}.{}: columns {} -> {}",
+                        event.getSchema(), event.getTable(), meta == null ? -1 : meta.getColumnCount(), refreshed.getColumnCount());
+                return refreshed;
+            }
+        } catch (Exception ex) {
+            throw new IllegalStateException("Failed to refresh enrich metadata for "
+                    + event.getSchema() + "." + event.getTable() + " at lsn=" + event.getLsn(), ex);
+        }
+        return meta;
     }
 
     /**

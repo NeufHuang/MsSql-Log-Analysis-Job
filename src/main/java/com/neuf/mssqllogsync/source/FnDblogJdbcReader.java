@@ -71,9 +71,12 @@ public class FnDblogJdbcReader implements AutoCloseable {
                 "  [Page ID], [Slot ID] " +
                 "FROM sys.fn_dblog(NULL, NULL) " +
                 "WHERE [Current LSN] > ? " +
-                "  AND [Operation] IN ('LOP_INSERT_ROWS','LOP_DELETE_ROWS','LOP_MODIFY_ROW','LOP_MODIFY_COLUMNS') " +
-                "  AND [Context] IN ('LCX_HEAP','LCX_CLUSTERED','LCX_MARK_AS_GHOST') " +
-                "  AND [AllocUnitId] IN (" + in + ") " +
+                "  AND ( " +
+                "    ( [Operation] IN ('LOP_INSERT_ROWS','LOP_DELETE_ROWS','LOP_MODIFY_ROW','LOP_MODIFY_COLUMNS') " +
+                "      AND [Context] IN ('LCX_HEAP','LCX_CLUSTERED','LCX_MARK_AS_GHOST') " +
+                "      AND [AllocUnitId] IN (" + in + ") ) " +
+                "    OR [Operation] IN ('LOP_BEGIN_XACT','LOP_COMMIT_XACT','LOP_ABORT_XACT','LOP_PREP_XACT','LOP_MARK_SAVEPOINT') " +
+                "  ) " +
                 "ORDER BY [Current LSN] ASC " +
                 "OPTION (MAXDOP 1)";
     }

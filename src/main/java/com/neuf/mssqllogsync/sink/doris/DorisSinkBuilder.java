@@ -62,8 +62,16 @@ public final class DorisSinkBuilder {
                               int sinkParallelism) {
         validate(cfg);
 
-        // Step 1: Lightweight metrics wrapper (preserves counters from legacy flow)
-        DataStream<ChangeEvent> meteredStream = stream
+        // Step 1: Optional best-effort target schema sync, then lightweight metrics wrapper.
+        DataStream<ChangeEvent> preparedStream = stream;
+        if (cfg.getSchemaSync() != null && cfg.getSchemaSync().isEnabled()) {
+            preparedStream = preparedStream
+                    .map(new DorisSchemaSyncOperator(cfg))
+                    .setParallelism(sinkParallelism)
+                    .name("Doris-Schema-Sync")
+                    .uid("doris-schema-sync");
+        }
+        DataStream<ChangeEvent> meteredStream = preparedStream
                 .map(new MetricsMapFunction())
                 .setParallelism(sinkParallelism)
                 .name("Doris-Sink-Metrics")

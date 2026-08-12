@@ -14,12 +14,24 @@ public class SchemaCache implements Serializable {
 
     private final Map<Long, TableMeta> byAllocUnit = new HashMap<>();
     private final Map<Long, TableMeta> byPartition = new HashMap<>();
+    private final Map<Long, TableMeta> byObjectId = new HashMap<>();
     private final Map<String, TableMeta> byFullName = new HashMap<>();
 
     public void add(TableMeta meta) {
         byAllocUnit.put(meta.getAllocationUnitId(), meta);
         byPartition.put(meta.getPartitionId(), meta);
+        byObjectId.put(meta.getObjectId(), meta);
         byFullName.put(meta.fullName(), meta);
+    }
+
+    public void replace(TableMeta meta) {
+        TableMeta old = byFullName.get(meta.fullName());
+        if (old != null) {
+            byAllocUnit.remove(old.getAllocationUnitId());
+            byPartition.remove(old.getPartitionId());
+            byObjectId.remove(old.getObjectId());
+        }
+        add(meta);
     }
 
     public TableMeta findByAllocUnit(long id) {
@@ -28,6 +40,10 @@ public class SchemaCache implements Serializable {
 
     public TableMeta findByPartition(long id) {
         return byPartition.get(id);
+    }
+
+    public TableMeta findByObjectId(long id) {
+        return byObjectId.get(id);
     }
 
     /** Lookup by "schema.table"; useful for keyBy(table)-routed downstream operators. */

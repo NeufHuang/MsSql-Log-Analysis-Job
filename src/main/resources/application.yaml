@@ -70,6 +70,14 @@ sink:
     #   columns: "col1,col2,col3"
     #   max_filter_ratio: "0.1"
     streamLoadProps: {}
+    # Optional best-effort target schema alignment over Doris FE MySQL/JDBC protocol.
+    # Failures (including narrowing/incompatible MODIFY COLUMN) are logged and ignored by default.
+    schemaSync:
+      enabled: false
+      jdbcUrl: "jdbc:mysql://127.0.0.1:9030/db"
+      database: ""                 # empty = parse from tableIdentifier; for multi-table mode set target database
+      ignoreFailures: true
+      alterExistingTypes: false     # true attempts MODIFY COLUMN; narrowing failures are logged/ignored
 
 flink:
   # Checkpoint controls how often FnDblogSource's lastLsn is persisted.

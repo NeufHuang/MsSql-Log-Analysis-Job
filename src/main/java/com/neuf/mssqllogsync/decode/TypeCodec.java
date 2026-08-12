@@ -48,24 +48,20 @@ public final class TypeCodec {
             case "float":    return Double.longBitsToDouble(HexUtil.readI64LE(buf, off));
             case "smallmoney": return new BigDecimal(HexUtil.readI32LE(buf, off)).movePointLeft(4);
             case "money": {
-                // SQL Server stores money as int64 with /10000 scale, but as two 32-bit halves swapped:
-                // high 32 bits first, then low 32 bits. We restore the natural int64 here.
-                long high = (long) HexUtil.readI32LE(buf, off);
-                long low  = ((long) HexUtil.readI32LE(buf, off + 4)) & 0xFFFFFFFFL;
-                long combined = (high << 32) | low;
-                return new BigDecimal(combined).movePointLeft(4);
+                long raw = HexUtil.readI64LE(buf, off);
+                return new BigDecimal(raw).movePointLeft(4);
             }
             case "smalldatetime": {
-                int days    = HexUtil.readU16LE(buf, off);
-                int minutes = HexUtil.readU16LE(buf, off + 2);
+                int minutes = HexUtil.readU16LE(buf, off);
+                int days    = HexUtil.readU16LE(buf, off + 2);
                 LocalDateTime dt = LocalDate.of(1900, 1, 1).plusDays(days)
                         .atStartOfDay().plusMinutes(minutes);
                 return dt.toString();
             }
             case "datetime": {
-                int days  = HexUtil.readI32LE(buf, off);
-                long ticks = ((long) HexUtil.readI32LE(buf, off + 4)) & 0xFFFFFFFFL;
-                long nanos = (ticks * 10_000_000L + 1) / 3;
+                long ticks = ((long) HexUtil.readI32LE(buf, off)) & 0xFFFFFFFFL;
+                int days  = HexUtil.readI32LE(buf, off + 4);
+                long nanos = ticks * 10_000_000L / 3L;
                 LocalDateTime dt = LocalDate.of(1900, 1, 1).plusDays(days)
                         .atStartOfDay().plusNanos(nanos);
                 return dt.toString();

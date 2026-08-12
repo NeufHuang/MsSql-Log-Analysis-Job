@@ -122,6 +122,13 @@ public class JdbcRowFetcher implements RowFetcher {
         }
     }
 
+    public void invalidateTable(String fullName) {
+        PreparedStatement ps = statementCache.remove(fullName);
+        if (ps != null) {
+            try { ps.close(); } catch (SQLException ignored) {}
+        }
+    }
+
     private PreparedStatement getOrCreateStatement(TableMeta meta) throws SQLException {
         String key = meta.fullName();
         PreparedStatement ps = statementCache.get(key);

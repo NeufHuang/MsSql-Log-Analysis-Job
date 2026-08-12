@@ -72,20 +72,15 @@ public final class MetaLoader {
         try (Connection conn = DriverManager.getConnection(
                 config.getJdbcUrl(), config.getUsername(), config.getPassword())) {
             for (String fq : config.getTables()) {
-                String[] parts = fq.split("\\.", 2);
-                if (parts.length != 2) {
+                String[] parts = splitTableName(fq);
+                if (parts == null) {
                     LOG.warn("Skip malformed table name (must be schema.table): {}", fq);
                     continue;
                 }
                 TableMeta meta = loadTable(conn, parts[0], parts[1]);
                 if (meta != null) {
                     cache.add(meta);
-                    LOG.info("Loaded meta: {} object_id={} alloc_unit_id={} columns={} pk={} {}",
-                            meta.fullName(), meta.getObjectId(), meta.getAllocationUnitId(),
-                            meta.getColumnCount(),
-                            meta.getPrimaryKeyColumns().stream().map(ColumnMeta::getName)
-                                    .collect(java.util.stream.Collectors.toList()),
-                            meta.getEnrichPlan());
+                    logLoadedMeta("Loaded meta", meta);
                 }
             }
         }
@@ -93,6 +88,36 @@ public final class MetaLoader {
             throw new IllegalStateException("No tables resolved from whitelist; check schema.table names and permissions.");
         }
         return cache;
+    }
+
+    public TableMeta loadTable(String fullName) throws SQLException {
+        String[] parts = splitTableName(fullName);
+        if (parts == null) {
+            throw new IllegalArgumentException("Table name must be schema.table: " + fullName);
+        }
+        try (Connection conn = DriverManager.getConnection(
+                config.getJdbcUrl(), config.getUsername(), config.getPassword())) {
+            TableMeta meta = loadTable(conn, parts[0], parts[1]);
+            if (meta != null) {
+                logLoadedMeta("Reloaded meta", meta);
+            }
+            return meta;
+        }
+    }
+
+    private static String[] splitTableName(String fq) {
+        if (fq == null) return null;
+        String[] parts = fq.split("\\.", 2);
+        return parts.length == 2 ? parts : null;
+    }
+
+    private static void logLoadedMeta(String prefix, TableMeta meta) {
+        LOG.info("{}: {} object_id={} alloc_unit_id={} columns={} pk={} {}",
+                prefix, meta.fullName(), meta.getObjectId(), meta.getAllocationUnitId(),
+                meta.getColumnCount(),
+                meta.getPrimaryKeyColumns().stream().map(ColumnMeta::getName)
+                        .collect(java.util.stream.Collectors.toList()),
+                meta.getEnrichPlan());
     }
 
     private TableMeta loadTable(Connection conn, String schema, String table) throws SQLException {
@@ -193,21 +218,25 @@ public final class MetaLoader {
             }
         }
 
-        // First pass: order by column_id, classify as fixed/var (only for supported cols).
-        // For unsupported, we still keep a placeholder slot (so null bit position aligns).
+        // First pass: order by column_id, classify supported fixed columns and every
+        // variable-area slot. Unsupported variable columns still occupy entries in the
+        // row's VarOffsetArray, so they must be counted when assigning varIndex values.
         List<RawCol> fixedOrdered = new ArrayList<>();
-        List<RawCol> varOrdered = new ArrayList<>();
+        List<RawCol> variableSlots = new ArrayList<>();
+        List<RawCol> unsupportedRemainder = new ArrayList<>();
         for (RawCol r : raw) {
-            if (unsupportedReasons.containsKey(r.columnId)) continue;
-            if (FIXED_TYPE_IDS.contains(r.systemTypeId) && !"varchar".equals(r.typeName)
-                    && !"nvarchar".equals(r.typeName) && !"varbinary".equals(r.typeName) && !"sysname".equals(r.typeName)) {
+            boolean unsupported = unsupportedReasons.containsKey(r.columnId);
+            if (!unsupported && isFixedStorage(r)) {
                 fixedOrdered.add(r);
-            } else {
-                varOrdered.add(r);
+            } else if (!isFixedStorage(r) && !r.computed && !r.sparse && !r.columnSet) {
+                variableSlots.add(r);
+            } else if (unsupported) {
+                unsupportedRemainder.add(r);
             }
         }
         fixedOrdered.sort(Comparator.comparingInt(o -> o.columnId));
-        varOrdered.sort(Comparator.comparingInt(o -> o.columnId));
+        variableSlots.sort(Comparator.comparingInt(o -> o.columnId));
+        unsupportedRemainder.sort(Comparator.comparingInt(o -> o.columnId));
 
         // Compute fixed offsets. Bit columns are NOT packed in v1 (limitation: each bit = 1 byte).
         Map<Integer, Integer> fixedOffsets = new HashMap<>();
@@ -221,11 +250,13 @@ public final class MetaLoader {
         }
 
         Map<Integer, Integer> varIndex = new HashMap<>();
-        for (int i = 0; i < varOrdered.size(); i++) {
-            varIndex.put(varOrdered.get(i).columnId, i);
+        for (int i = 0; i < variableSlots.size(); i++) {
+            varIndex.put(variableSlots.get(i).columnId, i);
         }
 
-        // Build ColumnMeta list ordered by physical layout: fixed first, then var, then unsupported at end.
+        // Build ColumnMeta list ordered by physical layout: supported fixed first,
+        // then every variable slot (including unsupported placeholders), then other
+        // unsupported columns that do not participate in simple in-row var decoding.
         List<ColumnMeta> result = new ArrayList<>(raw.size());
         for (RawCol r : fixedOrdered) {
             result.add(new ColumnMeta(
@@ -236,27 +267,38 @@ public final class MetaLoader {
                     true, null,
                     pkIds.contains(r.columnId)));
         }
-        for (RawCol r : varOrdered) {
+        for (RawCol r : variableSlots) {
+            String reason = unsupportedReasons.get(r.columnId);
+            boolean supported = reason == null;
             result.add(new ColumnMeta(
                     r.columnId, r.name, r.systemTypeId, r.typeName,
                     r.maxLength, r.precision, r.scale, r.nullable,
                     false, -1, -1,
                     varIndex.get(r.columnId), r.columnId - 1,
-                    true, null,
+                    supported, reason,
                     pkIds.contains(r.columnId)));
+            if (!supported) {
+                LOG.warn("Column {}.{} unsupported in v1: {}", objectId, r.name, reason);
+            }
         }
-        for (Map.Entry<Integer, String> e : unsupportedReasons.entrySet()) {
-            RawCol r = raw.stream().filter(x -> x.columnId == e.getKey()).findFirst().orElseThrow();
+        for (RawCol r : unsupportedRemainder) {
+            String reason = unsupportedReasons.get(r.columnId);
             result.add(new ColumnMeta(
                     r.columnId, r.name, r.systemTypeId, r.typeName,
                     r.maxLength, r.precision, r.scale, r.nullable,
                     false, -1, -1,
                     -1, r.columnId - 1,
-                    false, e.getValue(),
+                    false, reason,
                     pkIds.contains(r.columnId)));
-            LOG.warn("Column {}.{} unsupported in v1: {}", objectId, r.name, e.getValue());
+            LOG.warn("Column {}.{} unsupported in v1: {}", objectId, r.name, reason);
         }
         return Collections.unmodifiableList(result);
+    }
+
+    private static boolean isFixedStorage(RawCol r) {
+        return FIXED_TYPE_IDS.contains(r.systemTypeId) && !"varchar".equals(r.typeName)
+                && !"nvarchar".equals(r.typeName) && !"varbinary".equals(r.typeName)
+                && !"sysname".equals(r.typeName);
     }
 
     private static boolean isVarMaxOrLob(RawCol r) {

@@ -302,6 +302,8 @@ public class SyncConfig implements Serializable {
         private String databaseName;
         /** Extra Stream Load properties (e.g. read_json_by_line, format). */
         private Map<String, String> streamLoadProps = new LinkedHashMap<>();
+        /** Optional best-effort Doris schema sync over JDBC/MySQL protocol. */
+        private DorisSchemaSyncConfig schemaSync = new DorisSchemaSyncConfig();
 
         public String getFenodes() { return fenodes; }
         public void setFenodes(String fenodes) { this.fenodes = fenodes; }
@@ -335,6 +337,32 @@ public class SyncConfig implements Serializable {
 
         public Map<String, String> getStreamLoadProps() { return streamLoadProps; }
         public void setStreamLoadProps(Map<String, String> streamLoadProps) { this.streamLoadProps = streamLoadProps; }
+
+        public DorisSchemaSyncConfig getSchemaSync() { return schemaSync; }
+        public void setSchemaSync(DorisSchemaSyncConfig schemaSync) { this.schemaSync = schemaSync; }
+    }
+
+    public static class DorisSchemaSyncConfig implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private boolean enabled = false;
+        /** Doris JDBC/MySQL protocol URL, e.g. jdbc:mysql://fe-host:9030/db. */
+        private String jdbcUrl;
+        /** Optional database override; empty = parse from tableIdentifier. */
+        private String database;
+        private boolean ignoreFailures = true;
+        /** Try ALTER TABLE MODIFY COLUMN for existing columns when inferred source type changes. */
+        private boolean alterExistingTypes = false;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public String getJdbcUrl() { return jdbcUrl; }
+        public void setJdbcUrl(String jdbcUrl) { this.jdbcUrl = jdbcUrl; }
+        public String getDatabase() { return database; }
+        public void setDatabase(String database) { this.database = database; }
+        public boolean isIgnoreFailures() { return ignoreFailures; }
+        public void setIgnoreFailures(boolean ignoreFailures) { this.ignoreFailures = ignoreFailures; }
+        public boolean isAlterExistingTypes() { return alterExistingTypes; }
+        public void setAlterExistingTypes(boolean alterExistingTypes) { this.alterExistingTypes = alterExistingTypes; }
     }
 
     // ----------------------------------------------------------------------
