@@ -105,6 +105,9 @@ flink:
   # is always preserved.
   enrichParallelism: 1          # raise when full-image enrich is enabled and lazy-fetch is slow
   sinkParallelism: 1            # raise when the sink (Kafka/JDBC) becomes the bottleneck
+  # keyBy 粒度：table(默认, 表级保序, 单表串行) | pk(按主键分片, 同主键保序,
+  # 单表大表可跨 subtask 并行; 不同主键行间不保证全表顺序, 符合 latest-state 契约)
+  keyBy: table
   # AT_LEAST_ONCE matches our poll-based source semantics; EXACTLY_ONCE is allowed but
   # gives no extra guarantee here (the source is not transactional).
   checkpointingMode: AT_LEAST_ONCE

@@ -22,6 +22,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -79,9 +80,10 @@ public class MsSqlLogAnalysisJob {
                 .name("MSSQL-fn_dblog-Source")
                 .uid("mssql-fn-dblog-source");
 
+        boolean pkKeyBy = "pk".equalsIgnoreCase(fc.getKeyBy());
         int enrichParallelism = Math.max(1, fc.getEnrichParallelism());
         DataStream<ChangeEvent> enriched = source
-                .keyBy(MsSqlLogAnalysisJob::tableKey)
+                .keyBy(pkKeyBy ? MsSqlLogAnalysisJob::pkKey : MsSqlLogAnalysisJob::tableKey)
                 .flatMap(new EnrichOperator(config))
                 .setParallelism(enrichParallelism)
                 .name("Enrich-LazyFetch")
@@ -89,17 +91,35 @@ public class MsSqlLogAnalysisJob {
 
         int sinkParallelism = Math.max(1, fc.getSinkParallelism());
         KeyedStream<ChangeEvent, String> keyedForSink =
-                enriched.keyBy(MsSqlLogAnalysisJob::tableKey);
+                enriched.keyBy(pkKeyBy ? MsSqlLogAnalysisJob::pkKey : MsSqlLogAnalysisJob::tableKey);
         attachSink(keyedForSink, config.getSink(), config.getSource().getTables(), sinkParallelism);
 
-        LOG.info("Submitting Flink job: MSSQL Log Analysis v3 (sink={} enrichParallelism={} sinkParallelism={})",
-                config.getSink().getType(), enrichParallelism, sinkParallelism);
+        LOG.info("Submitting Flink job: MSSQL Log Analysis v3 (sink={} enrichParallelism={} sinkParallelism={} keyBy={})",
+                config.getSink().getType(), enrichParallelism, sinkParallelism, fc.getKeyBy());
         env.execute("mssql-log-analysis-job-v3");
     }
 
     /** Routing key for keyBy: "schema.table". Keeps per-table ordering across fan-out. */
     private static String tableKey(ChangeEvent e) {
         return e.getSchema() + "." + e.getTable();
+    }
+
+    /**
+     * Routing key for keyBy: "schema.table#pk1=v1|pk2=v2". Same primary key of a table
+     * always maps to the same subtask (ordering preserved per table+primary key, as the
+     * warehouse latest-state contract requires); different keys of the same table may
+     * parallelize across subtasks — enabling single-large-table throughput. Events without
+     * a primary key (raw partial UPDATE) fall back to the table-level key.
+     */
+    static String pkKey(ChangeEvent e) {
+        String t = e.getSchema() + "." + e.getTable();
+        Map<String, Object> pk = e.getPrimaryKey();
+        if (pk == null || pk.isEmpty()) return t;
+        StringBuilder sb = new StringBuilder(t).append('#');
+        pk.entrySet().stream()
+                .sorted(Map.Entry.comparingByKey())
+                .forEach(en -> sb.append(en.getKey()).append('=').append(en.getValue()).append('|'));
+        return sb.toString();
     }
 
     /**

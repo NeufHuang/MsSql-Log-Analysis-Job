@@ -447,6 +447,16 @@ public class SyncConfig implements Serializable {
          * ordering while allowing tables to be written in parallel.
          */
         private int sinkParallelism = 1;
+        /**
+         * keyBy routing granularity.
+         * "table" (default): key = schema.table — per-table ordering, single-table events are
+         *   serialized to one subtask (parallelism ceiling = number of tables).
+         * "pk": key = schema.table + primary key — same-key events stay ordered, different-key
+         *   rows of the same table parallelize across subtasks. Enables single large table
+         *   throughput at the cost of no global per-table ordering (allowed by the warehouse
+         *   latest-state contract: order per table+primary key only).
+         */
+        private String keyBy = "table";
 
         /**
          * Checkpoint tuning. EXACTLY_ONCE is recommended for state recovery semantics,
@@ -494,6 +504,9 @@ public class SyncConfig implements Serializable {
 
         public int getSinkParallelism() { return sinkParallelism; }
         public void setSinkParallelism(int sinkParallelism) { this.sinkParallelism = sinkParallelism; }
+
+        public String getKeyBy() { return keyBy; }
+        public void setKeyBy(String keyBy) { this.keyBy = keyBy; }
 
         public String getCheckpointingMode() { return checkpointingMode; }
         public void setCheckpointingMode(String checkpointingMode) { this.checkpointingMode = checkpointingMode; }
