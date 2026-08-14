@@ -21,6 +21,15 @@ public final class HexUtil {
         }
         return new String(out);
     }
+    /** Parse a plain hex string (no 0x prefix) into bytes. */
+    public static byte[] parseHex(String hex) {
+        if (hex == null) return null;
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
 
     public static int readU8(byte[] b, int off) {
         return b[off] & 0xFF;

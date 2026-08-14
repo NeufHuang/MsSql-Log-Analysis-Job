@@ -21,6 +21,8 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -52,6 +54,14 @@ public class MsSqlLogAnalysisJob {
         if (Boolean.getBoolean("mssql.log.sync.parentFirst")) {
             flinkCfg.setString("classloader.resolve-order", "parent-first");
         }
+        // MiniCluster direct-run (java -jar) builds its own Configuration and ignores
+        // flink-conf/config.yaml, so the Web UI port can only be pinned here.
+        // `flink run` on a real cluster reads the cluster config instead.
+        String webPort = System.getProperty("web.port");
+        if (notBlank(webPort)) {
+            flinkCfg.setString("web.port", webPort.trim());
+            LOG.info("Web UI port pinned via -Dweb.port: {}", webPort.trim());
+        }
         // Pass savepoint default dir via Flink config so `flink savepoint <jobId>`
         // (without a target arg) lands in the configured location.
         SyncConfig.FlinkConfig fc = config.getFlink();
@@ -78,9 +88,10 @@ public class MsSqlLogAnalysisJob {
                 .name("MSSQL-fn_dblog-Source")
                 .uid("mssql-fn-dblog-source");
 
+        boolean pkKeyBy = "pk".equalsIgnoreCase(fc.getKeyBy());
         int enrichParallelism = Math.max(1, fc.getEnrichParallelism());
         DataStream<ChangeEvent> enriched = source
-                .keyBy(MsSqlLogAnalysisJob::tableKey)
+                .keyBy(pkKeyBy ? MsSqlLogAnalysisJob::pkKey : MsSqlLogAnalysisJob::tableKey)
                 .flatMap(new EnrichOperator(config))
                 .setParallelism(enrichParallelism)
                 .name("Enrich-LazyFetch")
@@ -88,17 +99,35 @@ public class MsSqlLogAnalysisJob {
 
         int sinkParallelism = Math.max(1, fc.getSinkParallelism());
         KeyedStream<ChangeEvent, String> keyedForSink =
-                enriched.keyBy(MsSqlLogAnalysisJob::tableKey);
-        attachSink(keyedForSink, config.getSink(), sinkParallelism);
+                enriched.keyBy(pkKeyBy ? MsSqlLogAnalysisJob::pkKey : MsSqlLogAnalysisJob::tableKey);
+        attachSink(keyedForSink, config.getSink(), config.getSource().getTables(), sinkParallelism);
 
-        LOG.info("Submitting Flink job: MSSQL Log Analysis v3 (sink={} enrichParallelism={} sinkParallelism={})",
-                config.getSink().getType(), enrichParallelism, sinkParallelism);
+        LOG.info("Submitting Flink job: MSSQL Log Analysis v3 (sink={} enrichParallelism={} sinkParallelism={} keyBy={})",
+                config.getSink().getType(), enrichParallelism, sinkParallelism, fc.getKeyBy());
         env.execute("mssql-log-analysis-job-v3");
     }
 
     /** Routing key for keyBy: "schema.table". Keeps per-table ordering across fan-out. */
     private static String tableKey(ChangeEvent e) {
         return e.getSchema() + "." + e.getTable();
+    }
+
+    /**
+     * Routing key for keyBy: "schema.table#pk1=v1|pk2=v2". Same primary key of a table
+     * always maps to the same subtask (ordering preserved per table+primary key, as the
+     * warehouse latest-state contract requires); different keys of the same table may
+     * parallelize across subtasks — enabling single-large-table throughput. Events without
+     * a primary key (raw partial UPDATE) fall back to the table-level key.
+     */
+    static String pkKey(ChangeEvent e) {
+        String t = e.getSchema() + "." + e.getTable();
+        Map<String, Object> pk = e.getPrimaryKey();
+        if (pk == null || pk.isEmpty()) return t;
+        StringBuilder sb = new StringBuilder(t).append('#');
+        pk.entrySet().stream()
+                .sorted(Map.Entry.comparingByKey())
+                .forEach(en -> sb.append(en.getKey()).append('=').append(en.getValue()).append('|'));
+        return sb.toString();
     }
 
     /**
@@ -168,12 +197,32 @@ public class MsSqlLogAnalysisJob {
     }
 
     /**
+     * A single-table Doris sink silently merges every source table into one
+     * target — corrupt data for multi-table sync. Fail fast unless multi-table
+     * routing is explicitly enabled.
+     */
+    private static void validateDorisTableCount(List<String> sourceTables,
+                                                SyncConfig.DorisSinkConfig doris) {
+        if (doris.isMultiTable()) return;
+        int tableCount = sourceTables == null ? 0 : sourceTables.size();
+        if (tableCount > 1) {
+            throw new IllegalStateException(
+                    "sink.doris is configured with " + tableCount + " source table(s) but "
+                            + "sink.doris.multiTable=false: all tables would be written into the single "
+                            + "target " + doris.getTableIdentifier() + ". Either set sink.doris.multiTable=true "
+                            + "(routes each event to {targetDatabase}.{table}) or restrict source.tables to one "
+                            + "table for single-table Doris sync.");
+        }
+    }
+
+    /**
      * Attach the configured sink to the keyed stream. Console sinks use the legacy
      * {@code addSink} (RichSinkFunction) API; Kafka uses the Flink 1.18 unified
      * {@link KafkaSink} via {@code sinkTo}.
      */
     private static void attachSink(KeyedStream<ChangeEvent, String> stream,
                                    SyncConfig.SinkConfig sinkCfg,
+                                   List<String> sourceTables,
                                    int sinkParallelism) {
         String type = sinkCfg.getType() == null ? "console" : sinkCfg.getType().toLowerCase();
         switch (type) {
@@ -192,6 +241,7 @@ public class MsSqlLogAnalysisJob {
                                 ? sinkCfg.getKafka().getDelivery().getSemantic() : "at-least-once");
                 return;
             case "doris":
+                validateDorisTableCount(sourceTables, sinkCfg.getDoris());
                 DorisSinkBuilder.attach(stream, sinkCfg.getDoris(), sinkParallelism);
                 LOG.info("Sink wired: doris (fenodes={}, table={}, enable2pc={}, enableDelete={})",
                         sinkCfg.getDoris().getFenodes(),

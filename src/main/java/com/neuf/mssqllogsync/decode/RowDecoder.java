@@ -37,9 +37,18 @@ public final class RowDecoder {
 
     /**
      * @return a column-name -> value map, or {@code null} when the row cannot be decoded
-     *         (compressed record, unexpected NCol, truncated buffer...).
+     *         (compressed record, truncated buffer...). Throws {@link SchemaDriftException}
+     *         when the row column count differs from cached metadata.
      */
     public static Map<String, Object> decode(TableMeta meta, byte[] row) {
+        return decode(meta, row, false);
+    }
+
+    public static Map<String, Object> decodeAllowingTrailingExtraColumns(TableMeta meta, byte[] row) {
+        return decode(meta, row, true);
+    }
+
+    private static Map<String, Object> decode(TableMeta meta, byte[] row, boolean allowTrailingExtraColumns) {
         if (row == null || row.length < 4) {
             LOG.warn("Row buffer too short for table {}", meta.fullName());
             return null;
@@ -73,9 +82,18 @@ public final class RowDecoder {
         int ncol = HexUtil.readU16LE(row, ncolOff);
         int effectiveCols = ncol;
         if (ncol != meta.getColumnCount()) {
-            LOG.warn("NCol mismatch: row has {} cols but meta has {} for table {}",
-                    ncol, meta.getColumnCount(), meta.fullName());
-            effectiveCols = Math.min(ncol, meta.getColumnCount());
+            if (allowTrailingExtraColumns) {
+                // Tolerate BOTH directions when a refresh has already happened:
+                //  - ncol > meta: row was written after ADD COLUMN but metadata is stale
+                //  - ncol < meta: row was written BEFORE ADD COLUMN (old log record), the
+                //    current metadata has more columns. Decode the present leading columns
+                //    and leave the rest null rather than fail-and-restart-loop forever.
+                LOG.warn("Row has {} cols but refreshed metadata has {} for table {}; decoding known columns only",
+                        ncol, meta.getColumnCount(), meta.fullName());
+                effectiveCols = Math.min(ncol, meta.getColumnCount());
+            } else {
+                throw new SchemaDriftException(meta.fullName(), meta.getColumnCount(), ncol);
+            }
         }
         int nullBmpLen = hasNullBmp ? ((ncol + 7) >>> 3) : 0;
         int nullBmpOff = ncolOff + 2;
@@ -152,15 +170,15 @@ public final class RowDecoder {
                         continue;
                     }
                     int rawEnd = varEndOffsets[vi];
-                    if ((rawEnd & 0x8000) != 0 || rawEnd > row.length) {
+                    int end = rawEnd & 0x7FFF;
+                    if ((rawEnd & 0x8000) != 0 || end > row.length) {
                         LOG.warn("Complex column (row-overflow/LOB) {} in table {} - cannot inline-decode",
                                 col.getName(), meta.fullName());
                         out.put(col.getName(), "<decode-error:complex-column>");
                         physIdx++;
                         continue;
                     }
-                    int start = (vi == 0) ? varDataStart : varEndOffsets[vi - 1];
-                    int end   = rawEnd;
+                    int start = (vi == 0) ? varDataStart : (varEndOffsets[vi - 1] & 0x7FFF);
                     if (end > row.length || start > end) {
                         LOG.warn("Bad var bounds [{},{}) for col {} in {}", start, end, col.getName(), meta.fullName());
                         out.put(col.getName(), null);
@@ -184,11 +202,19 @@ public final class RowDecoder {
      * for tables that have no primary key declared.
      */
     public static Map<String, Object> decodePk(TableMeta meta, byte[] row) {
+        return decodePk(meta, row, false);
+    }
+
+    public static Map<String, Object> decodePkAllowingTrailingExtraColumns(TableMeta meta, byte[] row) {
+        return decodePk(meta, row, true);
+    }
+
+    private static Map<String, Object> decodePk(TableMeta meta, byte[] row, boolean allowTrailingExtraColumns) {
         if (!meta.hasPrimaryKey()) {
             // No PK on the table; pk-only is meaningless, emit full row instead.
-            return decode(meta, row);
+            return decode(meta, row, allowTrailingExtraColumns);
         }
-        Map<String, Object> all = decode(meta, row);
+        Map<String, Object> all = decode(meta, row, allowTrailingExtraColumns);
         if (all == null) return null;
         Map<String, Object> pkOnly = ChangeEvent.newRow();
         for (ColumnMeta c : meta.getPrimaryKeyColumns()) {

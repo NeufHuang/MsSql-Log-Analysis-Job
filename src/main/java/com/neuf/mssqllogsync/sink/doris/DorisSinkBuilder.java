@@ -62,9 +62,17 @@ public final class DorisSinkBuilder {
                               int sinkParallelism) {
         validate(cfg);
 
-        // Step 1: Lightweight metrics wrapper (preserves counters from legacy flow)
-        DataStream<ChangeEvent> meteredStream = stream
-                .map(new MetricsMapFunction())
+        // Step 1: Optional best-effort target schema sync, then lightweight metrics wrapper.
+        DataStream<ChangeEvent> preparedStream = stream;
+        if (cfg.getSchemaSync() != null && cfg.getSchemaSync().isEnabled()) {
+            preparedStream = preparedStream
+                    .map(new DorisSchemaSyncOperator(cfg))
+                    .setParallelism(sinkParallelism)
+                    .name("Doris-Schema-Sync")
+                    .uid("doris-schema-sync");
+        }
+        DataStream<ChangeEvent> meteredStream = preparedStream
+                .map(new MetricsMapFunction(cfg))
                 .setParallelism(sinkParallelism)
                 .name("Doris-Sink-Metrics")
                 .uid("doris-sink-metrics");
@@ -83,12 +91,20 @@ public final class DorisSinkBuilder {
     }
 
     private static DorisSink<ChangeEvent> buildSink(SyncConfig.DorisSinkConfig cfg) {
-        DorisOptions dorisOptions = DorisOptions.builder()
+        DorisOptions.Builder dorisOptionsBuilder = DorisOptions.builder()
                 .setFenodes(cfg.getFenodes())
-                .setTableIdentifier(cfg.getTableIdentifier())
                 .setUsername(cfg.getUsername())
-                .setPassword(cfg.getPassword())
-                .build();
+                .setPassword(cfg.getPassword());
+        if (cfg.isMultiTable()) {
+            // Multi-table mode: leave tableIdentifier empty so the connector
+            // enables multi-table load; per-record routing happens in the
+            // ChangeEventDorisSerializer via DorisRecord.of(db.table, bytes).
+            LOG.info("Doris sink in multi-table mode: routing each event to {}.{{event.table}}",
+                    targetDatabase(cfg));
+        } else {
+            dorisOptionsBuilder.setTableIdentifier(cfg.getTableIdentifier());
+        }
+        DorisOptions dorisOptions = dorisOptionsBuilder.build();
 
         Properties streamLoadProps = new Properties();
         // Mandatory for JSON format
@@ -118,7 +134,7 @@ public final class DorisSinkBuilder {
         // Use our own serializer that derives routing from ChangeEvent directly
         // instead of JsonDebeziumSchemaSerializer which re-parses a JSON string.
         DorisRecordSerializer<ChangeEvent> serializer =
-                new ChangeEventDorisSerializer(dorisOptions);
+                new ChangeEventDorisSerializer(cfg, dorisOptions);
 
         return DorisSink.<ChangeEvent>builder()
                 .setDorisReadOptions(DorisReadOptions.builder().build())
@@ -128,6 +144,24 @@ public final class DorisSinkBuilder {
                 .build();
     }
 
+    /**
+     * Database used for multi-table routing: {@code schemaSync.database} if set,
+     * else the database part of {@code tableIdentifier}. Fails fast when neither
+     * resolves, mirroring {@link ChangeEventDorisSerializer#targetDatabase()}.
+     */
+    private static String targetDatabase(SyncConfig.DorisSinkConfig cfg) {
+        SyncConfig.DorisSchemaSyncConfig sync = cfg.getSchemaSync();
+        if (sync != null && sync.getDatabase() != null && !sync.getDatabase().isBlank()) {
+            return sync.getDatabase();
+        }
+        String id = cfg.getTableIdentifier();
+        if (id != null && id.contains(".")) {
+            return id.split("\\.", 2)[0];
+        }
+        throw new IllegalArgumentException("sink.doris.multiTable=true requires a target database: "
+                + "set sink.doris.schemaSync.database or a database.table sink.doris.tableIdentifier");
+    }
+
     private static void validate(SyncConfig.DorisSinkConfig cfg) {
         if (cfg == null) {
             throw new IllegalArgumentException("sink.doris config is required");
@@ -135,7 +169,10 @@ public final class DorisSinkBuilder {
         if (cfg.getFenodes() == null || cfg.getFenodes().isEmpty()) {
             throw new IllegalArgumentException("sink.doris.fenodes is required");
         }
-        if (cfg.getTableIdentifier() == null || cfg.getTableIdentifier().isEmpty()) {
+        if (cfg.isMultiTable()) {
+            // Multi-table mode needs a resolvable target database for routing.
+            targetDatabase(cfg);
+        } else if (cfg.getTableIdentifier() == null || cfg.getTableIdentifier().isEmpty()) {
             throw new IllegalArgumentException(
                     "sink.doris.tableIdentifier is required (format: database.table)");
         }
@@ -153,30 +190,44 @@ public final class DorisSinkBuilder {
     }
 
     /**
-     * Lightweight pass-through map function that tracks {@code serializedRows} and
-     * {@code serializeErrors} counters under {@code mssql.sink.doris}. Preserves the
-     * metrics contract from the legacy {@link DebeziumJsonMapFunction} while allowing
-     * the actual serialization logic to live in {@link ChangeEventDorisSerializer}.
+     * Pass-through map function that performs a real (validation) serialization of
+     * every event so {@code serializedRows}/{@code serializeErrors} mean what their
+     * names promise. The produced bytes are discarded — the Doris sink re-serializes
+     * downstream — but a serialization failure is now caught, counted, and raised
+     * here instead of surfacing as an opaque writer-side exception. The double
+     * serialization cost is accepted for metric correctness on small JSON rows.
      */
     static final class MetricsMapFunction extends RichMapFunction<ChangeEvent, ChangeEvent> {
         private static final long serialVersionUID = 1L;
 
+        private final SyncConfig.DorisSinkConfig cfg;
+        private transient ChangeEventDorisSerializer serializer;
         private transient Counter serializedRows;
         private transient Counter serializeErrors;
 
+        MetricsMapFunction(SyncConfig.DorisSinkConfig cfg) {
+            this.cfg = cfg;
+        }
+
         @Override
-        public void open(Configuration parameters) {
+        public void open(Configuration parameters) throws Exception {
+            super.open(parameters);
             MetricGroup g = getRuntimeContext().getMetricGroup()
                     .addGroup("mssql").addGroup("sink").addGroup("doris");
             this.serializedRows = g.counter("serializedRows");
             this.serializeErrors = g.counter("serializeErrors");
+            DorisOptions dorisOptions = DorisOptions.builder()
+                    .setFenodes(cfg.getFenodes())
+                    .setUsername(cfg.getUsername())
+                    .setPassword(cfg.getPassword())
+                    .build();
+            this.serializer = new ChangeEventDorisSerializer(cfg, dorisOptions);
         }
 
         @Override
         public ChangeEvent map(ChangeEvent event) throws Exception {
             try {
-                // No actual serialization here — just counting.
-                // Serialization happens downstream in ChangeEventDorisSerializer.
+                serializer.serialize(event); // validate; result discarded
                 serializedRows.inc();
                 return event;
             } catch (Exception ex) {

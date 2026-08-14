@@ -1,6 +1,7 @@
 package com.neuf.mssqllogsync.sink.doris;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.neuf.mssqllogsync.config.SyncConfig;
 import com.neuf.mssqllogsync.event.ChangeEvent;
 import com.neuf.mssqllogsync.event.OpType;
 import org.apache.doris.flink.cfg.DorisOptions;
@@ -37,9 +38,11 @@ public final class ChangeEventDorisSerializer
     private static final long serialVersionUID = 1L;
 
     private final DorisOptions dorisOptions;
+    private final SyncConfig.DorisSinkConfig cfg;
     private final ObjectMapper objectMapper;
 
-    public ChangeEventDorisSerializer(DorisOptions dorisOptions) {
+    public ChangeEventDorisSerializer(SyncConfig.DorisSinkConfig cfg, DorisOptions dorisOptions) {
+        this.cfg = cfg;
         this.dorisOptions = dorisOptions;
         this.objectMapper = new ObjectMapper();
     }
@@ -48,7 +51,7 @@ public final class ChangeEventDorisSerializer
     public DorisRecord serialize(ChangeEvent event) {
         try {
             OpType op = event.getOp();
-            String tableId = dorisOptions.getTableIdentifier();
+            String tableId = resolveTableId(event);
 
             if (op == OpType.DELETE) {
                 return serializeDelete(event, tableId);
@@ -60,6 +63,37 @@ public final class ChangeEventDorisSerializer
             throw new RuntimeException(
                     "Failed to serialize ChangeEvent to Doris record", e);
         }
+    }
+
+    /**
+     * Resolve the target Doris table identifier for this event.
+     * <ul>
+     *   <li>Single-table mode: always {@code dorisOptions.getTableIdentifier()}.</li>
+     *   <li>Multi-table mode: {@code {targetDatabase}.{event.table}} where the
+     *       target database comes from {@code schemaSync.database} or the database
+     *       part of {@code tableIdentifier}.</li>
+     * </ul>
+     */
+    private String resolveTableId(ChangeEvent event) {
+        if (!cfg.isMultiTable()) {
+            return dorisOptions.getTableIdentifier();
+        }
+        String db = targetDatabase();
+        return db + "." + event.getTable();
+    }
+
+    /** Database for multi-table routing; must be resolvable (validated at startup). */
+    String targetDatabase() {
+        SyncConfig.DorisSchemaSyncConfig sync = cfg.getSchemaSync();
+        if (sync != null && sync.getDatabase() != null && !sync.getDatabase().isBlank()) {
+            return sync.getDatabase();
+        }
+        String id = cfg.getTableIdentifier();
+        if (id != null && id.contains(".")) {
+            return id.split("\\.", 2)[0];
+        }
+        throw new IllegalStateException("sink.doris.multiTable=true requires a target database: "
+                + "set sink.doris.schemaSync.database or a database.table sink.doris.tableIdentifier");
     }
 
     private DorisRecord serializeUpsert(ChangeEvent event, String tableId)
@@ -75,7 +109,7 @@ public final class ChangeEventDorisSerializer
         if (row == null) {
             row = new LinkedHashMap<>();
         }
-        DeleteOperation.addDeleteSign(row, true);
+        DeleteOperation.addDeleteSign(row, cfg.isEnableDelete());
         byte[] bytes = objectMapper.writeValueAsBytes(row);
         return DorisRecord.of(tableId, bytes);
     }

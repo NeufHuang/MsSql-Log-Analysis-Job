@@ -1,0 +1,12 @@
+# Flink Prometheus Reporter 配置片段（示例）
+# 放入 Flink 集群的 conf/flink-conf.yaml 或 JobManager 启动参数。
+# 启用后 mssql.fnDblog.* / mssql.enrich.* / mssql.sink.* 指标经 /metrics 暴露给 Prometheus。
+
+metrics.reporter.promfactory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
+metrics.reporter.promfactory.port: 9249
+metrics.reporter.promfactory.scope.variables.excludes: flink_job_id
+
+# 采样间隔（毫秒），影响 Prometheus 抓取精度与开销
+metrics.latency.granularity: operator
+metrics.scope.operator: <host>.operator.<operator_name>
+metrics.scope.task: <host>.task.<operator_name>.<subtask_index>

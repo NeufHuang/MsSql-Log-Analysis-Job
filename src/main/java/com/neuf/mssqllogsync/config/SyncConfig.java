@@ -52,6 +52,18 @@ public class SyncConfig implements Serializable {
         private OutputConfig output = new OutputConfig();
         /** Connection-level retry policy for transient JDBC failures. */
         private RetryConfig retry = new RetryConfig();
+        /** In-memory transaction buffer guards (see {@link TransactionBufferConfig}). */
+        private TransactionBufferConfig transactionBuffer = new TransactionBufferConfig();
+        /** Full-table snapshot phase config (see {@link SnapshotConfig}). */
+        private SnapshotConfig snapshot = new SnapshotConfig();
+        /**
+         * true (default): acquire a SQL Server application lock (sp_getapplock) at
+         * startup and fail fast if another job already holds it. Prevents two Flink
+         * job instances from polling the same fn_dblog and corrupting each other's
+         * LSN checkpoint (duplicate/lost events). Disable only for single-instance
+         * testing where no HA is needed.
+         */
+        private boolean singleInstance = true;
 
         public String getType() { return type; }
         public void setType(String type) { this.type = type; }
@@ -82,7 +94,92 @@ public class SyncConfig implements Serializable {
 
         public RetryConfig getRetry() { return retry; }
         public void setRetry(RetryConfig retry) { this.retry = retry; }
+
+        public TransactionBufferConfig getTransactionBuffer() { return transactionBuffer; }
+        public void setTransactionBuffer(TransactionBufferConfig transactionBuffer) { this.transactionBuffer = transactionBuffer; }
+
+        public boolean isSingleInstance() { return singleInstance; }
+        public void setSingleInstance(boolean singleInstance) { this.singleInstance = singleInstance; }
+        public SnapshotConfig getSnapshot() { return snapshot; }
+        public void setSnapshot(SnapshotConfig snapshot) { this.snapshot = snapshot; }
+        /**
+         * Behaviour when a TRUNCATE TABLE transaction commits on the source. TRUNCATE
+         * does not produce per-row DELETE records in fn_dblog (extent deallocation),
+         * so the downstream table would silently keep rows the source removed.
+         * "fail" (default): fail fast with a descriptive error so an operator can
+         * reconcile the target (re-truncate / re-run full snapshot). "skip": log +
+         * count and keep going — the operator explicitly accepts the divergence.
+         */
+        private String onTruncate = "fail";
+
+        public String getOnTruncate() { return onTruncate; }
+        public void setOnTruncate(String onTruncate) { this.onTruncate = onTruncate; }
     }
+
+    /**
+     * Guards for the in-memory transaction buffer in {@code FnDblogSource}. The
+     * source must buffer row events until the matching commit record is observed
+     * (committed-only filtering). These limits protect the TaskManager from
+     * unbounded buffering when a single transaction touches a very large number
+     * of rows (bulk UPDATE/DELETE) or many transactions stay open concurrently.
+     *
+     * <p>When a limit is exceeded the job fails fast with a descriptive error
+     * instead of silently emitting potentially uncommitted data. The task will
+     * then restart per {@code flink.restartStrategy} and replay the same log
+     * batch, so with an unlimited restart strategy this becomes a hard stop:
+     * raise the limits for your workload or review the offending transaction.
+     */
+    public static class TransactionBufferConfig implements Serializable {
+        private static final long serialVersionUID = 1L;
+        /** Max concurrent open transactions buffered before failing fast. */
+        private int maxActiveTransactions = 1000;
+        /** Max buffered row events per single transaction before failing fast. */
+        private int maxEventsPerTransaction = 10000;
+
+        public int getMaxActiveTransactions() { return maxActiveTransactions; }
+        public void setMaxActiveTransactions(int maxActiveTransactions) { this.maxActiveTransactions = maxActiveTransactions; }
+        public int getMaxEventsPerTransaction() { return maxEventsPerTransaction; }
+        public void setMaxEventsPerTransaction(int maxEventsPerTransaction) { this.maxEventsPerTransaction = maxEventsPerTransaction; }
+    }
+
+    /** Full-table snapshot ("bootstrap") phase run before the log phase. Reads every
+     * configured table in primary-key order and emits the current row set as INSERT
+     * events, so a downstream warehouse/report store can be initialised from the
+     * existing data — something the log phase alone cannot provide.
+     *
+     * <p>Correctness model:
+     * <ul>
+     *   <li>The LSN visible on the server before the first batch is captured as the
+     *       <b>anchor</b> and persisted in checkpoint state together with the shard
+     *       cursor. Restarts keep using the same anchor.</li>
+     *   <li>After every table has been scanned, the log phase starts at the anchor,
+     *       replaying all changes that happened during the snapshot. Duplicates are
+     *       harmless because downstream sinks upsert by primary key.</li>
+     *   <li>Tables without a primary key are rejected at startup (fail-fast): their
+     *       snapshot rows could not be safely replayed or upserted.</li>
+     * </ul>
+     *
+     * <p>Resource note: a full scan of a large table is a heavy read on the secondary.
+     * Schedule the initial run in a low-traffic window and use {@code pauseMs} to
+     * throttle between batches.
+     */
+    public static class SnapshotConfig implements Serializable {
+        private static final long serialVersionUID = 1L;
+        /** Enable the snapshot phase. Default false = behave exactly like before. */
+        private boolean enabled = false;
+        /** Rows fetched per batch (SELECT TOP n). */
+        private int batchSize = 10000;
+        /** Pause between batches, ms. 0 = no pause (fastest, heaviest on source). */
+        private long pauseMs = 0L;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public int getBatchSize() { return batchSize; }
+        public void setBatchSize(int batchSize) { this.batchSize = batchSize; }
+        public long getPauseMs() { return pauseMs; }
+        public void setPauseMs(long pauseMs) { this.pauseMs = pauseMs; }
+    }
+
 
     /**
      * Per-call backoff for transient JDBC failures (network blip, login timeout,
@@ -138,14 +235,36 @@ public class SyncConfig implements Serializable {
     public static class UpdateOutputConfig implements Serializable {
         private static final long serialVersionUID = 1L;
         /**
-         * "changed-only" (default, current v2.1 semantics) or "full-image".
-         * "full-image" requires source-side enrich which is on the v3 roadmap;
-         * setting it today logs a warning and falls back to "changed-only".
+         * "changed-only" (default) or "full-image". "full-image" routes partial
+         * UPDATEs through {@code EnrichOperator} lazy-fetch to produce full
+         * before/after row images (v3, implemented).
          */
         private String mode = "changed-only";
+        /**
+         * EnrichOperator lazy-fetch failure policy when update.mode=full-image.
+         * "fail" (default): the task fails fast and Flink restarts per its restart
+         * strategy — the offending row keeps failing until fixed or skipped.
+         * "skip": log + count the failure and drop this UPDATE, relying on a later
+         * INSERT/DELETE to represent the final dataset state. No dead-letter yet.
+         */
+        private String onFetchError = "fail";
+        /**
+         * When update.mode=changed-only but a table has variable-length columns
+         * (nvarchar/varchar/decimal/...), the raw UPDATE slice cannot be fully decoded
+         * into per-column before/after pairs (the variable-area offset table is outside
+         * the slice). Setting this true (default) routes such UPDATEs through
+         * {@code EnrichOperator} lazy-fetch anyway, so variable-length column values
+         * are not silently lost. Set false to keep pure changed-only decoding (those
+         * columns appear as partials / are dropped).
+         */
+        private boolean autoEnrichVarColumns = true;
 
         public String getMode() { return mode; }
         public void setMode(String mode) { this.mode = mode; }
+        public String getOnFetchError() { return onFetchError; }
+        public void setOnFetchError(String onFetchError) { this.onFetchError = onFetchError; }
+        public boolean isAutoEnrichVarColumns() { return autoEnrichVarColumns; }
+        public void setAutoEnrichVarColumns(boolean autoEnrichVarColumns) { this.autoEnrichVarColumns = autoEnrichVarColumns; }
     }
 
     // ----------------------------------------------------------------------
@@ -284,6 +403,15 @@ public class SyncConfig implements Serializable {
         private String fenodes = "127.0.0.1:8030";
         /** Target table identifier: "database.table". For multi-table mode, set the database name only. */
         private String tableIdentifier = "";
+        /**
+         * false (default): ALL source tables are written to the single table in
+         * {@code tableIdentifier}. The job fails fast at startup if more than one
+         * source table is configured, because silently merging tables corrupts data.
+         * true: route each event to {@code {targetDatabase}.{event.table}}; the
+         * target database comes from {@code schemaSync.database} or the database
+         * part of {@code tableIdentifier}. Requires a Unique Key model per table.
+         */
+        private boolean multiTable = false;
         private String username = "root";
         private String password = "";
         /**
@@ -302,12 +430,17 @@ public class SyncConfig implements Serializable {
         private String databaseName;
         /** Extra Stream Load properties (e.g. read_json_by_line, format). */
         private Map<String, String> streamLoadProps = new LinkedHashMap<>();
+        /** Optional best-effort Doris schema sync over JDBC/MySQL protocol. */
+        private DorisSchemaSyncConfig schemaSync = new DorisSchemaSyncConfig();
 
         public String getFenodes() { return fenodes; }
         public void setFenodes(String fenodes) { this.fenodes = fenodes; }
 
         public String getTableIdentifier() { return tableIdentifier; }
         public void setTableIdentifier(String tableIdentifier) { this.tableIdentifier = tableIdentifier; }
+
+        public boolean isMultiTable() { return multiTable; }
+        public void setMultiTable(boolean multiTable) { this.multiTable = multiTable; }
 
         public String getUsername() { return username; }
         public void setUsername(String username) { this.username = username; }
@@ -335,6 +468,32 @@ public class SyncConfig implements Serializable {
 
         public Map<String, String> getStreamLoadProps() { return streamLoadProps; }
         public void setStreamLoadProps(Map<String, String> streamLoadProps) { this.streamLoadProps = streamLoadProps; }
+
+        public DorisSchemaSyncConfig getSchemaSync() { return schemaSync; }
+        public void setSchemaSync(DorisSchemaSyncConfig schemaSync) { this.schemaSync = schemaSync; }
+    }
+
+    public static class DorisSchemaSyncConfig implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private boolean enabled = false;
+        /** Doris JDBC/MySQL protocol URL, e.g. jdbc:mysql://fe-host:9030/db. */
+        private String jdbcUrl;
+        /** Optional database override; empty = parse from tableIdentifier. */
+        private String database;
+        private boolean ignoreFailures = true;
+        /** Try ALTER TABLE MODIFY COLUMN for existing columns when inferred source type changes. */
+        private boolean alterExistingTypes = false;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public String getJdbcUrl() { return jdbcUrl; }
+        public void setJdbcUrl(String jdbcUrl) { this.jdbcUrl = jdbcUrl; }
+        public String getDatabase() { return database; }
+        public void setDatabase(String database) { this.database = database; }
+        public boolean isIgnoreFailures() { return ignoreFailures; }
+        public void setIgnoreFailures(boolean ignoreFailures) { this.ignoreFailures = ignoreFailures; }
+        public boolean isAlterExistingTypes() { return alterExistingTypes; }
+        public void setAlterExistingTypes(boolean alterExistingTypes) { this.alterExistingTypes = alterExistingTypes; }
     }
 
     // ----------------------------------------------------------------------
@@ -355,6 +514,16 @@ public class SyncConfig implements Serializable {
          * ordering while allowing tables to be written in parallel.
          */
         private int sinkParallelism = 1;
+        /**
+         * keyBy routing granularity.
+         * "table" (default): key = schema.table — per-table ordering, single-table events are
+         *   serialized to one subtask (parallelism ceiling = number of tables).
+         * "pk": key = schema.table + primary key — same-key events stay ordered, different-key
+         *   rows of the same table parallelize across subtasks. Enables single large table
+         *   throughput at the cost of no global per-table ordering (allowed by the warehouse
+         *   latest-state contract: order per table+primary key only).
+         */
+        private String keyBy = "table";
 
         /**
          * Checkpoint tuning. EXACTLY_ONCE is recommended for state recovery semantics,
@@ -402,6 +571,9 @@ public class SyncConfig implements Serializable {
 
         public int getSinkParallelism() { return sinkParallelism; }
         public void setSinkParallelism(int sinkParallelism) { this.sinkParallelism = sinkParallelism; }
+
+        public String getKeyBy() { return keyBy; }
+        public void setKeyBy(String keyBy) { this.keyBy = keyBy; }
 
         public String getCheckpointingMode() { return checkpointingMode; }
         public void setCheckpointingMode(String checkpointingMode) { this.checkpointingMode = checkpointingMode; }

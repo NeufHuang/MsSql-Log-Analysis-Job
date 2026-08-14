@@ -34,6 +34,12 @@ public class ChangeEvent implements Serializable {
      * routing. May be null when PK cannot be determined (e.g. raw partial UPDATE).
      */
     private Map<String, Object> primaryKey;
+    /**
+     * True when this event was produced by the full-table snapshot (bootstrap) phase
+     * rather than the fn_dblog log phase. Surfaces as {@code source.snapshot} in the
+     * Debezium envelope so consumers can distinguish initial loads from live changes.
+     */
+    private boolean snapshot;
 
     public ChangeEvent() {}
 
@@ -174,6 +180,9 @@ public class ChangeEvent implements Serializable {
     public boolean needsEnrich() {
         return op == OpType.UPDATE && pkValuesForEnrich != null && after == null;
     }
+
+    public boolean isSnapshot() { return snapshot; }
+    public void setSnapshot(boolean snapshot) { this.snapshot = snapshot; }
 
     /** Old/new pair for a single changed column. */
     public static class ColumnChange implements Serializable {

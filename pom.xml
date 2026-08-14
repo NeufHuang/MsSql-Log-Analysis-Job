@@ -17,11 +17,12 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.source>11</maven.compiler.source>
         <maven.compiler.target>11</maven.compiler.target>
-        <flink.version>1.18.1</flink.version>
-        <flink.connector.kafka.version>3.1.0-1.18</flink.connector.kafka.version>
-        <kafka.clients.version>3.4.0</kafka.clients.version>
-        <flink.connector.doris.version>1.6.1</flink.connector.doris.version>
+        <flink.version>1.20.5</flink.version>
+        <flink.connector.kafka.version>3.4.0-1.20</flink.connector.kafka.version>
+        <kafka.clients.version>3.9.0</kafka.clients.version>
+        <flink.connector.doris.version>26.1.1</flink.connector.doris.version>
         <mssql.jdbc.version>12.6.1.jre11</mssql.jdbc.version>
+        <mysql.jdbc.version>8.3.0</mysql.jdbc.version>
         <jackson.version>2.15.3</jackson.version>
         <snakeyaml.version>2.2</snakeyaml.version>
         <log4j.version>2.20.0</log4j.version>
@@ -66,7 +67,7 @@
         <!-- Doris sink (Stream Load via flink-doris-connector) -->
         <dependency>
             <groupId>org.apache.doris</groupId>
-            <artifactId>flink-doris-connector-1.18</artifactId>
+            <artifactId>flink-doris-connector-1.20</artifactId>
             <version>${flink.connector.doris.version}</version>
         </dependency>
 
@@ -75,6 +76,12 @@
             <groupId>com.microsoft.sqlserver</groupId>
             <artifactId>mssql-jdbc</artifactId>
             <version>${mssql.jdbc.version}</version>
+        </dependency>
+        <!-- Doris FE exposes MySQL protocol for optional best-effort schema sync. -->
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <version>${mysql.jdbc.version}</version>
         </dependency>
 
         <!-- JSON -->
