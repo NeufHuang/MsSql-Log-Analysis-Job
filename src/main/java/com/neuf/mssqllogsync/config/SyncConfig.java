@@ -54,6 +54,8 @@ public class SyncConfig implements Serializable {
         private RetryConfig retry = new RetryConfig();
         /** In-memory transaction buffer guards (see {@link TransactionBufferConfig}). */
         private TransactionBufferConfig transactionBuffer = new TransactionBufferConfig();
+        /** Full-table snapshot phase config (see {@link SnapshotConfig}). */
+        private SnapshotConfig snapshot = new SnapshotConfig();
         /**
          * true (default): acquire a SQL Server application lock (sp_getapplock) at
          * startup and fail fast if another job already holds it. Prevents two Flink
@@ -98,6 +100,20 @@ public class SyncConfig implements Serializable {
 
         public boolean isSingleInstance() { return singleInstance; }
         public void setSingleInstance(boolean singleInstance) { this.singleInstance = singleInstance; }
+        public SnapshotConfig getSnapshot() { return snapshot; }
+        public void setSnapshot(SnapshotConfig snapshot) { this.snapshot = snapshot; }
+        /**
+         * Behaviour when a TRUNCATE TABLE transaction commits on the source. TRUNCATE
+         * does not produce per-row DELETE records in fn_dblog (extent deallocation),
+         * so the downstream table would silently keep rows the source removed.
+         * "fail" (default): fail fast with a descriptive error so an operator can
+         * reconcile the target (re-truncate / re-run full snapshot). "skip": log +
+         * count and keep going — the operator explicitly accepts the divergence.
+         */
+        private String onTruncate = "fail";
+
+        public String getOnTruncate() { return onTruncate; }
+        public void setOnTruncate(String onTruncate) { this.onTruncate = onTruncate; }
     }
 
     /**
@@ -125,6 +141,45 @@ public class SyncConfig implements Serializable {
         public int getMaxEventsPerTransaction() { return maxEventsPerTransaction; }
         public void setMaxEventsPerTransaction(int maxEventsPerTransaction) { this.maxEventsPerTransaction = maxEventsPerTransaction; }
     }
+
+    /** Full-table snapshot ("bootstrap") phase run before the log phase. Reads every
+     * configured table in primary-key order and emits the current row set as INSERT
+     * events, so a downstream warehouse/report store can be initialised from the
+     * existing data — something the log phase alone cannot provide.
+     *
+     * <p>Correctness model:
+     * <ul>
+     *   <li>The LSN visible on the server before the first batch is captured as the
+     *       <b>anchor</b> and persisted in checkpoint state together with the shard
+     *       cursor. Restarts keep using the same anchor.</li>
+     *   <li>After every table has been scanned, the log phase starts at the anchor,
+     *       replaying all changes that happened during the snapshot. Duplicates are
+     *       harmless because downstream sinks upsert by primary key.</li>
+     *   <li>Tables without a primary key are rejected at startup (fail-fast): their
+     *       snapshot rows could not be safely replayed or upserted.</li>
+     * </ul>
+     *
+     * <p>Resource note: a full scan of a large table is a heavy read on the secondary.
+     * Schedule the initial run in a low-traffic window and use {@code pauseMs} to
+     * throttle between batches.
+     */
+    public static class SnapshotConfig implements Serializable {
+        private static final long serialVersionUID = 1L;
+        /** Enable the snapshot phase. Default false = behave exactly like before. */
+        private boolean enabled = false;
+        /** Rows fetched per batch (SELECT TOP n). */
+        private int batchSize = 10000;
+        /** Pause between batches, ms. 0 = no pause (fastest, heaviest on source). */
+        private long pauseMs = 0L;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public int getBatchSize() { return batchSize; }
+        public void setBatchSize(int batchSize) { this.batchSize = batchSize; }
+        public long getPauseMs() { return pauseMs; }
+        public void setPauseMs(long pauseMs) { this.pauseMs = pauseMs; }
+    }
+
 
     /**
      * Per-call backoff for transient JDBC failures (network blip, login timeout,

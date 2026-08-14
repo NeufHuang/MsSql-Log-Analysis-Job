@@ -52,10 +52,19 @@ Build:
 mvn -DskipTests package
 ```
 
-Run local jar with external config:
+Run local jar with external config (`java -jar` 直跑 MiniCluster 必须带 `--add-opens`，
+Flink chill/Kryo 在 Java 9+ 需要反射访问 java.base；`flink run` 方式由官方脚本自带):
 
 ```bash
-java -Dmssql.log.sync.parentFirst=true \
+java --add-opens java.base/java.util=ALL-UNNAMED \
+  --add-opens java.base/java.lang=ALL-UNNAMED \
+  --add-opens java.base/java.lang.invoke=ALL-UNNAMED \
+  --add-opens java.base/java.lang.reflect=ALL-UNNAMED \
+  --add-opens java.base/java.io=ALL-UNNAMED \
+  --add-opens java.base/java.net=ALL-UNNAMED \
+  --add-opens java.base/java.nio=ALL-UNNAMED \
+  --add-opens java.base/sun.nio.ch=ALL-UNNAMED \
+  -Dmssql.log.sync.parentFirst=true \
   -jar target/mssql-log-analysis-job-1.0.0-SNAPSHOT.jar \
   /path/to/application.yaml
 ```

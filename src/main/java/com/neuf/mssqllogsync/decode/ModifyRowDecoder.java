@@ -128,6 +128,10 @@ public final class ModifyRowDecoder {
                 try {
                     Object before = TypeCodec.decode(col, oldBytes, sliceOff, ovLen);
                     Object after  = TypeCodec.decode(col, newBytes, sliceOff, ovLen);
+                    // Packed bit columns share one byte: an UPDATE of one bit rewrites
+                    // the whole byte, so sibling bits would be reported as changed even
+                    // when their value is identical. Only report real value changes.
+                    if (java.util.Objects.equals(before, after)) continue;
                     if (decoded == null) decoded = new LinkedHashMap<>();
                     decoded.put(col.getName(), new ChangeEvent.ColumnChange(before, after));
                     continue;

@@ -72,7 +72,7 @@ public final class DorisSinkBuilder {
                     .uid("doris-schema-sync");
         }
         DataStream<ChangeEvent> meteredStream = preparedStream
-                .map(new MetricsMapFunction())
+                .map(new MetricsMapFunction(cfg))
                 .setParallelism(sinkParallelism)
                 .name("Doris-Sink-Metrics")
                 .uid("doris-sink-metrics");
@@ -190,30 +190,44 @@ public final class DorisSinkBuilder {
     }
 
     /**
-     * Lightweight pass-through map function that tracks {@code serializedRows} and
-     * {@code serializeErrors} counters under {@code mssql.sink.doris}. Preserves the
-     * metrics contract from the legacy {@link DebeziumJsonMapFunction} while allowing
-     * the actual serialization logic to live in {@link ChangeEventDorisSerializer}.
+     * Pass-through map function that performs a real (validation) serialization of
+     * every event so {@code serializedRows}/{@code serializeErrors} mean what their
+     * names promise. The produced bytes are discarded — the Doris sink re-serializes
+     * downstream — but a serialization failure is now caught, counted, and raised
+     * here instead of surfacing as an opaque writer-side exception. The double
+     * serialization cost is accepted for metric correctness on small JSON rows.
      */
     static final class MetricsMapFunction extends RichMapFunction<ChangeEvent, ChangeEvent> {
         private static final long serialVersionUID = 1L;
 
+        private final SyncConfig.DorisSinkConfig cfg;
+        private transient ChangeEventDorisSerializer serializer;
         private transient Counter serializedRows;
         private transient Counter serializeErrors;
 
+        MetricsMapFunction(SyncConfig.DorisSinkConfig cfg) {
+            this.cfg = cfg;
+        }
+
         @Override
-        public void open(Configuration parameters) {
+        public void open(Configuration parameters) throws Exception {
+            super.open(parameters);
             MetricGroup g = getRuntimeContext().getMetricGroup()
                     .addGroup("mssql").addGroup("sink").addGroup("doris");
             this.serializedRows = g.counter("serializedRows");
             this.serializeErrors = g.counter("serializeErrors");
+            DorisOptions dorisOptions = DorisOptions.builder()
+                    .setFenodes(cfg.getFenodes())
+                    .setUsername(cfg.getUsername())
+                    .setPassword(cfg.getPassword())
+                    .build();
+            this.serializer = new ChangeEventDorisSerializer(cfg, dorisOptions);
         }
 
         @Override
         public ChangeEvent map(ChangeEvent event) throws Exception {
             try {
-                // No actual serialization here — just counting.
-                // Serialization happens downstream in ChangeEventDorisSerializer.
+                serializer.serialize(event); // validate; result discarded
                 serializedRows.inc();
                 return event;
             } catch (Exception ex) {

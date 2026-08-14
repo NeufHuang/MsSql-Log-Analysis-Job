@@ -101,4 +101,18 @@ class ChangeEventDorisSerializerTest {
         String body = new String(r.getRow());
         assertTrue(body.contains("__DORIS_DELETE_SIGN__"), "delete sign missing: " + body);
     }
+
+    @Test
+    void enableDeleteFalseSetsDeleteSignToZero() {
+        SyncConfig.DorisSinkConfig cfg = singleTableCfg();
+        cfg.setEnableDelete(false);
+        Map<String, Object> before = new LinkedHashMap<>();
+        before.put("Id", 7);
+        ChangeEvent del = ChangeEvent.delete("dbo", "Orders", "00000001:00000000:0002", "tx1", before);
+
+        DorisRecord r = serialize(del, cfg);
+        String body = new String(r.getRow());
+        assertTrue(body.contains("\"__DORIS_DELETE_SIGN__\":\"0\""),
+                "delete sign should be 0 when enableDelete=false: " + body);
+    }
 }

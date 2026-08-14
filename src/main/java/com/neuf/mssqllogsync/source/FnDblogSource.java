@@ -50,6 +50,12 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     private transient ListState<String> lsnState;
     private transient ListState<TransactionTracker.TransactionBuffer> transactionState;
     private transient TransactionTracker transactionTracker;
+    private transient ListState<String> snapshotState;
+    private transient SnapshotPhase snapshotPhase;
+    /** Raw snapshot state JSON restored in initializeState (schema cache loads later in open). */
+    private transient String snapshotStateJson;
+    private transient SnapshotReader snapshotReader;
+    private transient boolean snapshotPending;
 
     // Resolved at open() time from config; cached for hot path.
     private transient boolean deletePkOnly;
@@ -80,7 +86,12 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     private transient volatile boolean sourceBatchFull;
     /** Age (ms) of the oldest active buffered transaction; -1 when none. */
     private transient volatile long oldestActiveTransactionAgeMs = -1L;
+    private transient Counter snapshotRowsCounter;
+    private transient Counter snapshotTablesCompletedCounter;
+    private transient volatile boolean snapshotPhaseActive;
     private transient Set<String> ddlTransactions;
+    private transient Set<String> truncateTransactions;
+    private transient Counter truncateDetectedCounter;
 
     public FnDblogSource(SyncConfig config) {
         this.config = config;
@@ -114,6 +125,9 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 new ListStateDescriptor<>("fn-dblog-transaction-buffers",
                         TypeInformation.of(TransactionTracker.TransactionBuffer.class));
         transactionState = context.getOperatorStateStore().getListState(txDesc);
+        ListStateDescriptor<String> snapDesc =
+                new ListStateDescriptor<>("fn-dblog-snapshot-state", BasicTypeInfo.STRING_TYPE_INFO);
+        snapshotState = context.getOperatorStateStore().getListState(snapDesc);
         transactionTracker = new TransactionTracker(maxActiveTransactions(), maxEventsPerTransaction());
         if (context.isRestored()) {
             for (String s : lsnState.get()) {
@@ -123,6 +137,13 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                         lastLsn = candidate;
                     }
                 }
+            }
+            snapshotStateJson = null;
+            for (String s : snapshotState.get()) {
+                if (s != null && !s.isEmpty()) snapshotStateJson = s;
+            }
+            if (snapshotStateJson != null) {
+                LOG.info("Restored snapshot phase state ({} bytes)", snapshotStateJson.length());
             }
             if (lastLsn != null) {
                 LOG.info("Restored lastLsn from checkpoint (minimum of {} entries): {}", lsnState.get(), lastLsn);
@@ -145,6 +166,13 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 transactionState.add(b);
             }
         }
+        snapshotState.clear();
+        if (snapshotPhase != null) {
+            // Persist BOTH in-progress cursors and the terminal "done" state. Without the
+            // done marker a restart after a completed snapshot would treat the empty state
+            // as "never ran" and rescan every table.
+            snapshotState.add(snapshotPhase.toJson());
+        }
     }
 
     @Override
@@ -153,6 +181,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         running = true;
         schemaCache = new MetaLoader(config.getSource()).load();
         ddlTransactions = new HashSet<>();
+        truncateTransactions = new HashSet<>();
         if (transactionTracker == null) {
             transactionTracker = new TransactionTracker(maxActiveTransactions(), maxEventsPerTransaction());
         }
@@ -160,7 +189,8 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         if (config.getSource().isSingleInstance()) {
             reader.acquireSingleInstanceLock(singleInstanceLockName());
         }
-        if (lastLsn == null) {
+        initSnapshotPhase();
+        if (lastLsn == null && !snapshotPending) {
             String configured = config.getSource().getStartLsn();
             if (configured != null && !configured.isBlank()) {
                 lastLsn = LsnCursor.of(configured.trim());
@@ -178,6 +208,103 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
             if (connectionRetriesCounter != null) connectionRetriesCounter.inc();
         };
         reader.setRetryCounter(onRetry);
+    }
+
+    /**
+     * Initialise the snapshot (bootstrap) phase when source.snapshot.enabled is true.
+     * Restores a persisted cursor (checkpoint) when present; otherwise starts fresh and
+     * captures the anchor LSN — the point the log phase will resume from once every
+     * configured table has been scanned. The anchor is persisted together with the
+     * cursor in one state document, so a restart can never skip the anchor window.
+     */
+    private void initSnapshotPhase() throws Exception {
+        SyncConfig.SnapshotConfig sc = config.getSource().getSnapshot();
+        if (sc == null || !sc.isEnabled()) {
+            snapshotPending = false;
+            return;
+        }
+        List<TableMeta> tables = new ArrayList<>(schemaCache.all());
+        snapshotReader = new JdbcSnapshotReader(config.getSource());
+        if (snapshotStateJson != null) {
+            snapshotPhase = SnapshotPhase.fromJson(tables, snapshotReader, sc.getPauseMs(), snapshotStateJson);
+            LOG.info("Snapshot phase restored: done={} tableIndex={} lastPk={}",
+                    snapshotPhase.isDone(), snapshotPhase.getTableIndex(), snapshotPhase.getLastPkWire());
+        } else {
+            snapshotPhase = new SnapshotPhase(tables, snapshotReader, sc.getPauseMs());
+        }
+        if (snapshotPhase.isDone()) {
+            snapshotPending = false;
+            LOG.info("Snapshot phase already completed; log phase resumes from checkpoint LSN");
+            return;
+        }
+        for (TableMeta meta : tables) {
+            if (!meta.hasPrimaryKey()) {
+                throw new IllegalStateException(
+                        "Snapshot requires a primary key on every configured table, but "
+                                + meta.fullName() + " has none. Exclude it from source.tables "
+                                + "or disable source.snapshot.enabled.");
+            }
+        }
+        if (snapshotPhase.getAnchorLsn() == null) {
+            snapshotPhase.setAnchorLsn(reader.currentMaxLsn().value());
+            LOG.info("Snapshot phase anchor LSN captured: {}", snapshotPhase.getAnchorLsn());
+        }
+        snapshotPending = true;
+        LOG.info("Snapshot phase pending: {} table(s), anchor={}, pauseMs={}",
+                tables.size(), snapshotPhase.getAnchorLsn(), sc.getPauseMs());
+    }
+
+    /**
+     * Scan every configured table in PK order and emit the current row set as INSERT
+     * events (marked snapshot=true). Runs before the log loop; the checkpoint lock
+     * brackets each batch's emits + cursor advance so a checkpoint between batches
+     * persists a consistent resume point. On completion {@code lastLsn} is set to the
+     * anchor, making the log phase replay every change that happened during the scan
+     * (duplicates converge via downstream PK upserts).
+     */
+    private void runSnapshotPhase(SourceContext<ChangeEvent> ctx) throws Exception {
+        final Object lock = ctx.getCheckpointLock();
+        snapshotPhaseActive = true;
+        LOG.info("Snapshot phase started: {} table(s)", snapshotPhase.tables().size());
+        while (running && !snapshotPhase.isDone()) {
+            TableMeta meta = snapshotPhase.currentTable();
+            List<Map<String, Object>> batch = snapshotPhase.nextBatch();
+            if (batch == null) {
+                break; // all tables scanned
+            }
+            if (batch.isEmpty()) {
+                snapshotPhase.advanceTable();
+                if (snapshotTablesCompletedCounter != null) snapshotTablesCompletedCounter.inc();
+                LOG.info("Snapshot table {} completed ({} tables remaining)",
+                        meta.fullName(), snapshotPhase.tables().size() - snapshotPhase.getTableIndex());
+                continue;
+            }
+            synchronized (lock) {
+                for (Map<String, Object> row : batch) {
+                    ctx.collect(buildSnapshotEvent(meta, row));
+                    if (snapshotRowsCounter != null) snapshotRowsCounter.inc();
+                }
+                snapshotPhase.advanceCursor(batch);
+            }
+            snapshotPhase.pause();
+        }
+        snapshotPhaseActive = false;
+        if (!snapshotPhase.isDone()) {
+            LOG.warn("Snapshot phase interrupted before completion (running={}); will resume from checkpoint", running);
+            return;
+        }
+        lastLsn = LsnCursor.ofTrusted(snapshotPhase.getAnchorLsn());
+        snapshotPending = false;
+        LOG.info("Snapshot phase complete: {} table(s) scanned, log phase starts at anchor LSN {}",
+                snapshotPhase.tables().size(), lastLsn);
+    }
+
+    private ChangeEvent buildSnapshotEvent(TableMeta meta, Map<String, Object> after) {
+        ChangeEvent e = ChangeEvent.insert(meta.getSchemaName(), meta.getTableName(),
+                snapshotPhase.getAnchorLsn(), null, after);
+        e.setPrimaryKey(PkExtractor.fromRowMap(meta, after));
+        e.setSnapshot(true);
+        return e;
     }
 
     /** Translate string-mode config into hot-path booleans and warn on unimplemented modes. */
@@ -253,6 +380,10 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         schemaDriftDetectedCounter = g.counter("schemaDriftDetected");
         schemaRefreshSuccessCounter = g.counter("schemaRefreshSuccess");
         schemaRefreshFailureCounter = g.counter("schemaRefreshFailure");
+        truncateDetectedCounter = g.counter("truncateDetected");
+        snapshotRowsCounter = g.counter("snapshotRows");
+        snapshotTablesCompletedCounter = g.counter("snapshotTablesCompleted");
+        g.gauge("snapshotPhase", (Gauge<Integer>) () -> snapshotPhaseActive ? 1 : 0);
         g.gauge("lastLsn", (Gauge<String>) () -> lastLsn == null ? "" : lastLsn.value());
         g.gauge("lastFetchLatencyMs", (Gauge<Long>) () -> lastFetchLatencyMs);
         g.gauge("lastBatchSize", (Gauge<Integer>) () -> lastBatchSize);
@@ -267,6 +398,22 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     @Override
     public void run(SourceContext<ChangeEvent> ctx) throws Exception {
         final Object lock = ctx.getCheckpointLock();
+        if (snapshotPending) {
+            runSnapshotPhase(ctx);
+        }
+        if (lastLsn == null) {
+            // Snapshot phase was interrupted before completion and left no anchor.
+            // lastLsn must be non-null for the log phase: fall back to the anchor if
+            // captured, else the configured startLsn, else the current max LSN.
+            if (snapshotPhase != null && snapshotPhase.getAnchorLsn() != null) {
+                lastLsn = LsnCursor.ofTrusted(snapshotPhase.getAnchorLsn());
+            } else {
+                String configured = config.getSource().getStartLsn();
+                lastLsn = (configured != null && !configured.isBlank())
+                        ? LsnCursor.of(configured.trim())
+                        : reader.currentMaxLsn();
+            }
+        }
         while (running) {
             List<FnDblogJdbcReader.LogRow> batch;
             long fetchStart = System.nanoTime();
@@ -352,11 +499,26 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                     LOG.info("Observed DDL transaction {} name={} at lsn={}",
                             row.transactionId, row.transactionName, row.currentLsn);
                 }
+                if (isTruncateTransaction(row.transactionName) && row.transactionId != null) {
+                    truncateTransactions.add(row.transactionId);
+                    LOG.warn("Observed TRUNCATE TABLE transaction {} at lsn={} — it produces no per-row DELETE records",
+                            row.transactionId, row.currentLsn);
+                }
+                break;
+            case "LOP_PREP_XACT":
+                // 2PC prepare is NOT the final outcome: the coordinator later sends
+                // COMMIT or ABORT. Keep the buffer until that final record — releasing
+                // here would emit uncommitted events if the transaction aborts after
+                // prepare (violates the committed-only contract).
+                LOG.info("Observed PREP for transaction {} at lsn={}; holding buffer until COMMIT/ABORT",
+                        row.transactionId, row.currentLsn);
                 break;
             case "LOP_COMMIT_XACT":
-            case "LOP_PREP_XACT":
                 if (ddlTransactions.remove(row.transactionId)) {
                     refreshAllSchemasAfterDdl(row);
+                }
+                if (truncateTransactions.remove(row.transactionId)) {
+                    handleTruncateCommit(row);
                 }
                 List<ChangeEvent> committed = transactionTracker.commit(row.transactionId);
                 for (ChangeEvent event : committed) {
@@ -379,6 +541,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 break;
             case "LOP_ABORT_XACT":
                 ddlTransactions.remove(row.transactionId);
+                truncateTransactions.remove(row.transactionId);
                 if (transactionTracker.hasSavepoint(row.transactionId)) {
                     int droppedToSavepoint = transactionTracker.rollbackToSavepoint(row.transactionId, row.currentLsn);
                     LOG.info("Dropped {} buffered event(s) for savepoint rollback in transaction {} at lsn={}",
@@ -406,9 +569,15 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         boolean readerNeedsRebuild = false;
         int refreshedCount = 0;
         MetaLoader loader = new MetaLoader(config.getSource());
+        BackoffPolicy backoff = newBackoff();
         for (TableMeta meta : current) {
             try {
-                TableMeta refreshed = loader.loadTable(meta.fullName());
+                TableMeta refreshed = backoff.execute("ddlRefresh " + meta.fullName(),
+                        () -> loader.loadTable(meta.fullName()),
+                        () -> { /* MetaLoader opens a fresh connection per call */ },
+                        attempt -> {
+                            if (connectionRetriesCounter != null) connectionRetriesCounter.inc();
+                        });
                 if (refreshed == null) {
                     LOG.warn("DDL metadata refresh could not resolve {}; keeping previous metadata", meta.fullName());
                     continue;
@@ -455,6 +624,38 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                 || n.contains("drop index")
                 || n.contains("offline index build")
                 || n.contains("online index build");
+    }
+
+    private static boolean isTruncateTransaction(String transactionName) {
+        if (transactionName == null) return false;
+        return transactionName.toLowerCase(java.util.Locale.ROOT).contains("truncate table");
+    }
+
+    /**
+     * A committed TRUNCATE TABLE produces no per-row DELETE records (the rows are
+     * dropped by extent deallocation), so the downstream table would silently keep
+     * rows the source removed. Default behaviour is fail-fast: the task fails with a
+     * descriptive error (restart strategy replays the same transaction, so the failure
+     * is stable until an operator acts). {@code source.onTruncate=skip} explicitly
+     * accepts the divergence and continues.
+     */
+    private void handleTruncateCommit(FnDblogJdbcReader.LogRow row) {
+        if (truncateDetectedCounter != null) truncateDetectedCounter.inc();
+        String onTruncate = config.getSource().getOnTruncate() == null
+                ? "fail" : config.getSource().getOnTruncate().toLowerCase(java.util.Locale.ROOT);
+        if ("skip".equals(onTruncate)) {
+            LOG.error("TRUNCATE TABLE committed at lsn={} (transaction {}): per-row DELETE events "
+                    + "are NOT produced by fn_dblog. The downstream table still holds rows the "
+                    + "source removed — continuing because source.onTruncate=skip was explicitly set.",
+                    row.currentLsn, row.transactionId);
+            return;
+        }
+        throw new IllegalStateException(
+                "TRUNCATE TABLE committed at lsn=" + row.currentLsn + " (transaction " + row.transactionId
+                        + "): fn_dblog does not produce per-row DELETE records for TRUNCATE, so the "
+                        + "downstream table would silently keep rows the source removed. "
+                        + "Reconcile the target table(s) manually (re-truncate / re-run full snapshot), "
+                        + "or set source.onTruncate=skip to explicitly accept the divergence.");
     }
 
     private void recordMetric(ChangeEvent event) {
@@ -555,7 +756,12 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
 
     private TableMeta refreshSchema(TableMeta meta, SchemaDriftException drift, FnDblogJdbcReader.LogRow row) {
         try {
-            TableMeta refreshed = new MetaLoader(config.getSource()).loadTable(meta.fullName());
+            TableMeta refreshed = newBackoff().execute("schemaRefresh " + meta.fullName(),
+                    () -> new MetaLoader(config.getSource()).loadTable(meta.fullName()),
+                    () -> { /* MetaLoader opens a fresh connection per call */ },
+                    attempt -> {
+                        if (connectionRetriesCounter != null) connectionRetriesCounter.inc();
+                    });
             if (refreshed == null) {
                 throw new IllegalStateException("Table no longer resolvable: " + meta.fullName());
             }
@@ -575,6 +781,14 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
             throw new IllegalStateException("Failed to refresh schema for " + meta.fullName()
                     + " at lsn=" + row.currentLsn + ": " + ex.getMessage(), ex);
         }
+    }
+
+    /** Backoff policy from source.retry for JDBC calls that previously had no retry. */
+    private BackoffPolicy newBackoff() {
+        SyncConfig.RetryConfig rc = config.getSource().getRetry();
+        return new BackoffPolicy(
+                rc.getMaxAttempts(), rc.getInitialDelayMs(), rc.getMaxDelayMs(),
+                rc.getBackoffMultiplier(), rc.getJitterRatio());
     }
 
     private void rebuildReader() throws Exception {
@@ -659,7 +873,13 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
 
         // v3 full-image (or auto-enrich of variable-length columns): emit a partial event
         // for the downstream EnrichOperator to complete by lazy-fetching the row.
-        if (shouldEnrichUpdate(meta) && meta.hasPrimaryKey()) {
+        //
+        // When the slice leaves partially-covered columns (r.partials), the decoded
+        // changedColumns alone cannot represent those columns' new values — emitting
+        // them would silently drop part of the UPDATE (e.g. a decimal whose magnitude
+        // sits outside the slice). Any PK table in that shape must lazy-fetch instead.
+        boolean hasUndecodablePartials = r.partials != null && !r.partials.isEmpty();
+        if ((shouldEnrichUpdate(meta) || hasUndecodablePartials) && meta.hasPrimaryKey()) {
             Object[] pk = PkExtractor.extract(meta, row.rowLogContents2);
             if (pk != null) {
                 raw.put("schemaColumnCount", meta.getColumnCount());
@@ -695,9 +915,12 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
     private ChangeEvent handleModifyColumns(TableMeta meta, FnDblogJdbcReader.LogRow row) {
         Map<String, Object> raw = buildUpdateRaw(row);
 
-        // v3 full-image (or auto-enrich of variable-length columns): emit partial event;
-        // EnrichOperator will fetch after-image (before stays null).
-        if (shouldEnrichUpdate(meta) && meta.hasPrimaryKey()) {
+        // LOP_MODIFY_COLUMNS carries the new values in its payload, but the v1 decoder
+        // cannot map them back to columns. Skipping it would silently drop multi-column
+        // UPDATEs on fixed-only tables (the changed-only promise), so ANY table with a
+        // primary key routes through EnrichOperator lazy-fetch instead. Latest-state
+        // contract makes the current-row read acceptable.
+        if (meta.hasPrimaryKey()) {
             Object[] pk = PkExtractor.extract(meta, row.rowLogContents2);
             if (pk != null) {
                 raw.put("schemaColumnCount", meta.getColumnCount());
@@ -710,7 +933,7 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
                     meta.fullName(), row.currentLsn);
         }
 
-        LOG.warn("Skipping undecodable LOP_MODIFY_COLUMNS for {} at lsn={}: no PK for enrich and no log-decodable column image",
+        LOG.warn("Skipping undecodable LOP_MODIFY_COLUMNS for {} at lsn={}: no PK for enrich",
                 meta.fullName(), row.currentLsn);
         if (undecodableCounter != null) undecodableCounter.inc();
         return null;
@@ -753,6 +976,10 @@ public class FnDblogSource extends RichSourceFunction<ChangeEvent> implements Ch
         if (reader != null) {
             reader.close();
             reader = null;
+        }
+        if (snapshotReader != null) {
+            snapshotReader.close();
+            snapshotReader = null;
         }
         super.close();
     }

@@ -14,6 +14,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Enrichment (JDBC) values must serialize identically to the direct log decoder
@@ -96,5 +97,18 @@ class JdbcValueNormalizerTest {
     void utf8CharPreserved() {
         assertEquals("你好", JdbcValueNormalizer.normalize(
                 col("nvarchar", 231, 0, true, null), "你好"));
+    }
+
+    @Test
+    void datetimeoffsetKeepsOriginalOffsetFromDriverType() {
+        // mssql-jdbc 12.x returns microsoft.sql.DateTimeOffset; the normalizer must keep
+        // the ORIGINAL offset to match direct decode (TypeCodec) wire shape. The exact
+        // wall-clock instant depends on the JVM timezone inside valueOf, so assert the
+        // full driver-native expression and the offset suffix instead.
+        microsoft.sql.DateTimeOffset dto = microsoft.sql.DateTimeOffset.valueOf(
+                java.sql.Timestamp.valueOf("2026-08-13 09:00:00"), 330); // +05:30
+        Object out = JdbcValueNormalizer.normalize(col("datetimeoffset", 43, 7, true, null), dto);
+        assertEquals(dto.getOffsetDateTime().toString(), out.toString());
+        assertTrue(out.toString().endsWith("+05:30"));
     }
 }

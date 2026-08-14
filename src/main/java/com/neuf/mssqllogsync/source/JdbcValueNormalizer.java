@@ -117,10 +117,15 @@ final class JdbcValueNormalizer {
 
     private static OffsetDateTime toOffsetDateTime(Object jdbc) {
         if (jdbc instanceof OffsetDateTime) return (OffsetDateTime) jdbc;
+        if (jdbc instanceof microsoft.sql.DateTimeOffset) {
+            // mssql-jdbc 12.x returns microsoft.sql.DateTimeOffset for datetimeoffset
+            // columns: it carries the ORIGINAL offset (unlike the legacy Timestamp path,
+            // which is UTC-normalized and loses it). Match the direct-decode wire shape.
+            return ((microsoft.sql.DateTimeOffset) jdbc).getOffsetDateTime();
+        }
         if (jdbc instanceof Timestamp) {
-            // SQL Server datetimeoffset via JDBC loses the offset; the driver returns
-            // a UTC-normalized Timestamp. Re-express as UTC +00:00 (best effort) rather
-            // than fabricating the original offset we cannot recover here.
+            // Legacy fallback: driver returned a UTC-normalized Timestamp. Re-express as
+            // UTC +00:00 (best effort) rather than fabricating the original offset.
             return ((Timestamp) jdbc).toLocalDateTime().atOffset(ZoneOffset.UTC);
         }
         return OffsetDateTime.parse(jdbc.toString());

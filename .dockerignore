@@ -1,0 +1,20 @@
+tmp/
+*.log
+.git/
+.gitignore
+scripts/
+docs/
+conf/
+*.md
+# 保留 fat jar，排除编译中间产物
+target/classes/
+target/test-classes/
+target/generated-sources/
+target/generated-test-sources/
+target/maven-archiver/
+target/maven-status/
+target/surefire-reports/
+target/*.class
+target/*.txt
+target/*.lst
+target/*.xml

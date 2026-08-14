@@ -31,7 +31,8 @@ public class ColumnMeta implements Serializable {
     private final int nullBitPosition;   // 0-based bit position in null bitmap
     private final boolean supported;     // false => skip but keep slot
     private final String unsupportedReason;
-    private final boolean primaryKey;    // true => part of the table's primary key
+    private final int bitPosition;      // 0-based bit index in packed byte; -1 = non-bit
+    private final boolean primaryKey;   // true => part of the table's primary key
 
     public ColumnMeta(int columnId, String name, int systemTypeId, String typeName,
                       int maxLength, int precision, int scale, boolean nullable,
@@ -39,6 +40,17 @@ public class ColumnMeta implements Serializable {
                       int varIndex, int nullBitPosition,
                       boolean supported, String unsupportedReason,
                       boolean primaryKey) {
+        this(columnId, name, systemTypeId, typeName, maxLength, precision, scale, nullable,
+                isFixed, fixedOffset, fixedLength, varIndex, nullBitPosition, supported,
+                unsupportedReason, primaryKey, -1);
+    }
+
+    public ColumnMeta(int columnId, String name, int systemTypeId, String typeName,
+                      int maxLength, int precision, int scale, boolean nullable,
+                      boolean isFixed, int fixedOffset, int fixedLength,
+                      int varIndex, int nullBitPosition,
+                      boolean supported, String unsupportedReason,
+                      boolean primaryKey, int bitPosition) {
         this.columnId = columnId;
         this.name = name;
         this.systemTypeId = systemTypeId;
@@ -55,6 +67,7 @@ public class ColumnMeta implements Serializable {
         this.supported = supported;
         this.unsupportedReason = unsupportedReason;
         this.primaryKey = primaryKey;
+        this.bitPosition = bitPosition;
     }
 
     public int getColumnId() { return columnId; }
@@ -64,6 +77,8 @@ public class ColumnMeta implements Serializable {
     public int getMaxLength() { return maxLength; }
     public int getPrecision() { return precision; }
     public int getScale() { return scale; }
+    /** 0-based bit index within the packed fixed-area byte; -1 when not a packed bit column. */
+    public int getBitPosition() { return bitPosition; }
     public boolean isNullable() { return nullable; }
     public boolean isFixed() { return isFixed; }
     public int getFixedOffset() { return fixedOffset; }

@@ -71,14 +71,24 @@ flink run -c com.neuf.mssqllogsync.MsSqlLogAnalysisJob \
 
 ```bash
 docker build -t mssql-log-sync:1.20.5 .          # 见仓库根 Dockerfile
-# MiniCluster 本地跑（挂载配置）
+# MiniCluster 本地跑（挂载配置）。java -jar / java -cp 直跑时必须带 --add-opens：
+# Flink 1.20 的 chill/Kryo 序列化器在 Java 9+ 需要反射访问 java.base 内部包，
+# 官方 flink 启动脚本自带这些参数，直跑 JVM 则必须手动加上（否则事件跨 keyBy
+# shuffle 时抛 InaccessibleObjectException）。生产 `flink run` 方式不需要。
 docker run --rm --network host \
   -v /path/to/application.yaml:/etc/mssql-log-sync/application.yaml \
   mssql-log-sync:1.20.5 \
-  bash -c 'java -Dmssql.log.sync.parentFirst=true \
+  bash -c 'java --add-opens java.base/java.util=ALL-UNNAMED \
+    --add-opens java.base/java.lang=ALL-UNNAMED \
+    --add-opens java.base/java.lang.invoke=ALL-UNNAMED \
+    --add-opens java.base/java.lang.reflect=ALL-UNNAMED \
+    --add-opens java.base/java.io=ALL-UNNAMED \
+    --add-opens java.base/java.net=ALL-UNNAMED \
+    --add-opens java.base/java.nio=ALL-UNNAMED \
+    --add-opens java.base/sun.nio.ch=ALL-UNNAMED \
+    -Dmssql.log.sync.parentFirst=true \
     -cp "/opt/flink/lib/*:/opt/flink/usrlib/mssql-log-analysis-job.jar" \
     com.neuf.mssqllogsync.MsSqlLogAnalysisJob /etc/mssql-log-sync/application.yaml'
-```
 
 生产环境用 Flink Standalone / K8s 时，以该镜像作为 JobManager / TaskManager 镜像，作业 jar 已内置在 `/opt/flink/usrlib/`。镜像不含 DB 凭据，配置通过 volume 挂载。
 
@@ -93,6 +103,47 @@ docker run --rm --network host \
 - checkpoint 只存 `lastLsn` + 事务缓冲，**不含表集合**；
 - 重启时重新加载全部表元数据（含新表），新旧表都从 checkpoint 的 `lastLsn` 继续；
 - **新表从当前同步位置开始，历史数据不补**（latest-state 语义，仅同步之后的新增变更）。
+
+## 全量快照（Snapshot / Bootstrap）
+
+日志增量只能同步「启动之后」的变更；报表库/数仓首轮上线需要把存量数据先拉平。开启
+`source.snapshot.enabled=true` 后，job 启动时先进入快照阶段，再进入日志阶段：
+
+1. **取锚点 LSN**：快照开始前读取 `fn_dblog` 当前最大 LSN 作为锚点 A，与扫描游标一起
+   原子持久化进 checkpoint（同一份状态文档，重启不会漂移）。
+2. **按主键顺序扫表**：每张表用 `SELECT TOP (n) ... WHERE pk > 游标 ORDER BY pk` 分片
+   拉取（复合主键用行构造器 `(a,b) > (?,?)`），每行以 `op=INSERT` + `source.snapshot="true"`
+   事件走与增量相同的 pipeline（keyBy → EnrichOperator 直通 → sink）。逐批推进游标，
+   checkpoint 在批之间落盘 → **中断后断点续扫，不重头**（SIGKILL 实测验证）。
+3. **切换到日志阶段**：全部表扫完后，日志阶段从锚点 A 开始重放快照期间发生的变更，
+   重叠部分靠下游主键 upsert 幂等收敛。快照期间的行最终以日志重放的版本为准。
+4. **完成后不重扫**：`done` 标记持久化；再次重启直接进日志阶段（实测验证）。
+
+约束与注意：
+
+- **所有配置表必须有主键**。无主键表在启动时 fail-fast（快照行无法安全重放/upsert）。
+- **存量重放代价**：快照是对备库的全表顺序扫描，大表是重操作。首轮上线请错峰执行，
+  用 `snapshot.pauseMs` 在批间节流；`snapshot.batchSize` 控制每批行数。
+- **快照吞吐**：快照阶段在 source（并行度 1）内串行执行，逐批 `TOP n` 查询。千兆网络
+  下单线程实测约每秒数千行量级（含批间停顿）；大批量表建议夜间执行或后续扩展并行。
+- **下游兼容**：快照事件与普通 INSERT 同 envelope，仅 `source.snapshot` 字段不同；
+  消费端按主键 upsert 即可，无需区分快照/增量。
+- **升级到快照模式**：已有增量 job 首次开启 `snapshot.enabled=true` 会全量重放一遍
+  （幂等 upsert，不产生错误数据），但会消耗一轮全表扫描成本。
+- **`java -jar` 直跑必须带 `--add-opens`**（见上文 Docker 段），否则事件跨 keyBy
+  shuffle 时 Kryo 序列化抛 `InaccessibleObjectException`。
+
+配置：
+
+```yaml
+source:
+  snapshot:
+    enabled: false          # true = 启动时先跑全量快照
+    batchSize: 10000        # 每批 SELECT TOP n
+    pauseMs: 0              # 批间停顿（备库节流）；0 = 不停顿
+```
+
+
 
 ## 部署要点
 
@@ -242,6 +293,7 @@ UPDATE 在 `output.update.mode=full-image` 时由 `EnrichOperator` 反查补齐�
 | `undecodable` | Counter | 未能转换为 ChangeEvent 的原日志行数 |
 | `connectionRetries` | Counter | reader 触发的退避重试次数 |
 | `committedTransactions` | Counter | 已提交事务数 |
+
 | `abortedTransactions` | Counter | 已丢弃（回滚）事务数 |
 | `transactionBufferOverflow` | Counter | 事务缓冲超限 fail-fast 次数 |
 | `totalRowsDecoded` | Counter | 累计解码并发出的行数（用于与源表 count 对账） |
@@ -293,16 +345,21 @@ SQL Server 的 `LOP_MODIFY_ROW` 对 UPDATE 只记录**发生变化的字节切�
 - **`changed-only` + `autoEnrichVarColumns: false`**：纯直接解码，变长列记为 partial 或丢弃（适合只关心固定长度列、且表无变长列的场景）。
 
 > 结论：**报表场景默认配置（changed-only + autoEnrichVarColumns=true）即可正确处理含变长列的 UPDATE**；无变长列的表（纯 int/datetime 等）可直接解码，不触发反查。
-
+> **partial 列强制反查**：`LOP_MODIFY_ROW` 切片若只部分覆盖某些定长列（例如 decimal 的
+> magnitude 落在切片外），这些列的新值无法从切片重建。此类 UPDATE（`partialColumns` 非空）
+> 会自动升级为反查补齐，**不会**静默丢弃列值（2026-08-13 起；之前会丢列）。
 ## 已知限制
-
 - **支持的表**：堆 / 聚集索引，**未启用行或页压缩**，无 LOB / sparse / computed / column set / columnstore。
+- **rowversion/timestamp 列**：物理上正确占位（8 字节定长槽位，不破坏后续列解码），值输出 `<skip:unsupported_type:timestamp>` 占位符；enrichment 反查同样输出占位符。报表场景如需版本号请上游另建 int/bigint 列。
+
 - **支持的类型**：`bit / tinyint / smallint / int / bigint / decimal / numeric / money / smallmoney / float / real / smalldatetime / datetime / date / time / datetime2 / datetimeoffset / uniqueidentifier / char / nchar / varchar / nvarchar / binary / varbinary（非 max）`。
-- **bit 列限制**：未实现 bit 打包，单表多个 `bit` 列会导致后续列偏移错误；多 bit 列的表请改成单 bit + tinyint。
+- **bit 列**：已实现打包解码（实测 SQL Server 2019：所有 bit 列合并 ceil(n/8) 字节，LSB-first，组位于第一个 bit 列位置；连续/跨列/多字节三形态均验证）。多 bit 列的表可正常同步。
 - **char/varchar 字符集**：`char/varchar` 用 ISO-8859-1 兜底；非 Latin1 数据请改用 `nchar/nvarchar`。`nchar/nvarchar` 按 UTF-16LE 正确解码（含中文等非 Latin1，Docker 实测 `中文`/`nv中文` 均正确）。
 - **DDL 感知（自动刷新）**：`ALTER TABLE ADD/DROP/ALTER COLUMN`、索引构建等 DDL 事务会触发元数据自动刷新（事务名检测 + NCol 不匹配反应式重载），无需重启；DDL 事件本身不发送到正常 DML sink。冷启动/恢复时消费 ADD COLUMN 前的历史记录也能宽容解码（缺失列填 null），不会重启循环。
 - **复杂列偏移**：包含 row-overflow / sparse / 复杂列时可能出现 `<decode-error>` 标记，不会让作业失败。
 - **事务缓冲上限**：`source.transactionBuffer.maxActiveTransactions`（默认 1000）/ `maxEventsPerTransaction`（默认 10000）超限时作业 fail-fast（防止发出未提交数据）；超大事务请调大上限或审视事务规模。
+- **TRUNCATE TABLE**：fn_dblog 对 TRUNCATE 不产生逐行 DELETE 记录（extent 释放），下游会静默残留已删行。默认检测到 TRUNCATE 提交即任务 fail-fast（`source.onTruncate=fail`，错误信息含恢复指引）；`skip` 显式接受不一致。实测 TRUNCATE 后 AllocUnitId 不变，后续增量不受影响。
+- **sp_rename 改表名**：不触发 DDL 刷新（事务名/NCol 均不变），事件 `schema/table` 字段沿用旧名——按表名路由的 Kafka/Doris 消费方需自行处理改名映射。
 
 ## Docker 本地验证
 

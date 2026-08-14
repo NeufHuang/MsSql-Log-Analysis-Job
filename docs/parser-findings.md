@@ -34,15 +34,36 @@
 | Doris schema sync | **已实现（best-effort）** | FE MySQL/JDBC 协议 `ADD/MODIFY COLUMN`，`ignoreFailures` 控制失败容忍 |
 | 事务缓冲上限 | **可配置** | `source.transactionBuffer.{maxActiveTransactions,maxEventsPerTransaction}`；超限 fail-fast（防泄漏未提交数据），`transactionBufferOverflow` metric 计数 |
 | Doris 多表 | **已实现** | `multiTable=true` 按 `{db}.{event.table}` 路由；`false` + 多源表启动 fail-fast 防串表 |
+| 全量快照（bootstrap） | **已实现 + Docker 实测** | `source.snapshot.enabled`：锚点 LSN + 分片游标同文档原子进 checkpoint；主键顺序分片扫描；快照完成从锚点重放日志；SIGKILL 断点续扫、快照期间变更重放、done 不重扫三场景 Docker 实测通过（2026-08-13）。无主键表 fail-fast |
 
 ## 遗留问题（未闭环）
 
 | 优先级 | 问题 | 说明 |
 |---|---|---|
+| ~~P1~~ | ~~rowversion 布局错位~~ | **已修复（2026-08-13）+ Docker 实测**：timestamp(189) 计入 fixed 区 8 字节槽位 |
+| ~~P1~~ | ~~LOP_MODIFY_COLUMNS/partial 静默丢 UPDATE~~ | **已修复（2026-08-13）+ Docker 实测**：有 PK 的 MODIFY_COLUMNS 无条件 enrich；partial 列强制 enrich |
+| ~~P1~~ | ~~多 bit 列错位~~ | **已修复（2026-08-13）+ Docker 实测**：bit 列打包（ceil(n/8) 字节，LSB-first，组位于第一个 bit 列位置；实测验证连续/跨列/9 列三形态）。`ModifyRowDecoder` 对同字节 sibling bit 只报真变化列 |
+| ~~P1~~ | ~~TRUNCATE 静默漏数据~~ | **已修复（2026-08-13）+ Docker 实测**：事务名 `TRUNCATE TABLE` 检测；提交时默认 fail-fast（`source.onTruncate=fail`），`skip` 显式接受不一致。TRUNCATE 后 AllocUnitId 不变（实测），后续增量不受影响 |
+| ~~P1~~ | ~~datetimeoffset 反查丢 offset~~ | **已修复（2026-08-13）+ 单测 + Docker 实测**：`microsoft.sql.DateTimeOffset` 分支保留原始 offset，快照/direct/enrich 三路径一致 |
+| ~~P2~~ | ~~DDL 刷新失败无限重启循环~~ | **已修复（2026-08-13）**：两处 schema 刷新（主动/反应式）的 JDBC 调用包进 BackoffPolicy，瞬时故障被吸收 |
 | P1 | unsupported 列输出契约不一致 | direct decode 出 `<unsupported:...>` 占位符，enrichment 反查却含真实 LOB/XML 值 |
-| P1 | direct/enrichment 类型序列化不一致 | binary/datetime2/datetimeoffset/rowversion/XML/LOB 需统一序列化策略 |
+| P1 | direct/enrichment 类型序列化不一致 | binary/XML/LOB 需统一序列化策略（datetime2/datetimeoffset/rowversion 已随上方修复统一） |
 | P1/P2 | no-PK 表 upsert 语义 | 已抑制 unsafe UPDATE；append-only/raw/dead-letter 模式未实现 |
-| P2 | 结构化 dead-letter 通道 | 当前被跳过的事件可观测（`enrichFail`/`undecodable`/`totalRowsDecoded` metric + 结构化日志）但对账依赖人工；独立 DLQ sink 未实现 |
+| P2 | 结构化 dead-letter 通道 | 见下方「DLQ 设计（未实现）」 |
+| P2 | savepoint 补偿形态不完整 | `isSavepointCompensation` 仅匹配 LOP_DELETE_ROWS+LCX_MARK_AS_GHOST 空内容补偿；UPDATE/DELETE 回滚的补偿记录会按正常事件发出（latest-state 下侥幸收敛）。Docker 实测仅覆盖 INSERT-only savepoint |
+| P2 | sp_rename 盲区 | 改名不触发 DDL 刷新双通道（事务名不匹配、NCol 不变），事件 schema/table 用旧名 → 按表名路由的 sink 落错表 |
+| P2 | changed-only UPDATE envelope 缺 PK 列 | after/before 只含 changedColumns，按 Debezium 惯例从 after 取 upsert 键的消费方拼不出完整行 |
+| P2 | 审查发现的其余生产风险 | DorisSchemaSync alterExistingTypes 每事件每列 DDL；ConfigLoader 静默忽略未知 YAML 字段；schemaSync 多 subtask 并发 DDL 竞态；singleInstance 锁在 Always On 只读副本未实测；对账仅有行数无内容校验；无生产量级压测基准（详见 2026-08-13 CodeAudit 报告 history://CodeAudit） |
+
+## DLQ 设计（未实现，供后续批次参考）
+
+目标：被跳过/失败的事件进独立死信通道，支持对账与回放。建议形态：
+
+- **事件**：ChangeEvent 原样 + 包装字段（skip 原因、源 LSN、时间戳、表名）。
+- **通道**：Kafka 专 topic（`{prefix}.deadletter`，保留原始 PK 便于回放）；Doris 模式落专用 Duplicate Key 表；console 模式走 stderr 结构化日志。
+- **来源接入**：`undecodable`（FnDblogSource）、`enrichFail`（EnrichOperator onFetchError=skip 时）、TRUNCATE skip 事件、序列化失败（MetricsMapFunction）。
+- **回放**：独立工具从 DLQ 按 PK 反查源表当前行重放 upsert；TRUNCATE 类事件人工确认。
+- **对账**：DLQ 计数 metric + 周期性「源表 count vs 下游 count vs DLQ count」三方比对。
 
 ## 生产就绪（新增，2026-08-12）
 

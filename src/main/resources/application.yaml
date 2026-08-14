@@ -14,6 +14,19 @@ source:
   tables:
     - dbo.YourTable               # 精确表名；也支持通配符：dbo.orders*（前缀匹配）或 dbo.*（整模式）
                                   # 通配符启动时展开为匹配的用户表（排除 sys/INFORMATION_SCHEMA/guest）
+  # 全量快照（bootstrap）阶段：在日志增量之前，按主键顺序扫描每张表，
+  # 把存量数据以 INSERT 事件（source.snapshot="true"）灌入下游，实现报表库/数仓首轮拉平。
+  # 完成后从快照锚点 LSN 开始重放日志增量，重叠部分靠下游主键 upsert 幂等收敛。
+  # 要求：所有配置表必须有主键（无主键表启动 fail-fast）；快照期间对备库是全表扫描，请错峰执行。
+  snapshot:
+    enabled: false          # true = 启动时先跑全量快照（锚点 + 游标进 checkpoint，断点续扫）
+    batchSize: 10000        # 每批 SELECT TOP n
+    pauseMs: 0              # 批间停顿（备库节流）；0 = 不停顿（最快，对备库压力最大）
+  # 事务缓冲护栏（仅提交过滤会缓冲行事件直到 COMMIT）。超限 fail-fast（防泄漏未提交数据）：
+  # TRUNCATE TABLE 行为：fn_dblog 对 TRUNCATE 不产生逐行 DELETE（extent 释放），
+  # 下游会静默残留源库已删除的行。fail(默认)：检测到 TRUNCATE 提交即任务失败，
+  # 由运维对账下游（重清/重跑全量）；skip：显式接受不一致，记日志+metric 继续。
+  onTruncate: fail           # fail | skip
   output:
     delete:
       mode: pk-only          # pk-only | full-row

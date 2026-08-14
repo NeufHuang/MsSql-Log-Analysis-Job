@@ -54,6 +54,14 @@ public class MsSqlLogAnalysisJob {
         if (Boolean.getBoolean("mssql.log.sync.parentFirst")) {
             flinkCfg.setString("classloader.resolve-order", "parent-first");
         }
+        // MiniCluster direct-run (java -jar) builds its own Configuration and ignores
+        // flink-conf/config.yaml, so the Web UI port can only be pinned here.
+        // `flink run` on a real cluster reads the cluster config instead.
+        String webPort = System.getProperty("web.port");
+        if (notBlank(webPort)) {
+            flinkCfg.setString("web.port", webPort.trim());
+            LOG.info("Web UI port pinned via -Dweb.port: {}", webPort.trim());
+        }
         // Pass savepoint default dir via Flink config so `flink savepoint <jobId>`
         // (without a target arg) lands in the configured location.
         SyncConfig.FlinkConfig fc = config.getFlink();

@@ -48,7 +48,9 @@ public final class MetaLoader {
             108,  // numeric
             175,  // char
             239,  // nchar
-            173   // binary
+            173,  // binary
+            189   // timestamp (rowversion): 8-byte fixed storage; unsupported value-wise
+                     // but MUST occupy its fixed-area slot or all following columns shift
     );
 
     private static final java.util.Set<String> SUPPORTED_TYPES = java.util.Set.of(
@@ -273,12 +275,23 @@ public final class MetaLoader {
         // First pass: order by column_id, classify supported fixed columns and every
         // variable-area slot. Unsupported variable columns still occupy entries in the
         // row's VarOffsetArray, so they must be counted when assigning varIndex values.
+        // Supported bit columns are classified separately: SQL Server packs ALL bit
+        // columns of a table into ceil(n/8) shared bytes (LSB first, column_id order),
+        // and the packed group sits in the fixed area at the position of the FIRST bit
+        // column (verified against SQL Server 2019 row hex).
         List<RawCol> fixedOrdered = new ArrayList<>();
+        List<RawCol> bitCols = new ArrayList<>();
         List<RawCol> variableSlots = new ArrayList<>();
         List<RawCol> unsupportedRemainder = new ArrayList<>();
         for (RawCol r : raw) {
             boolean unsupported = unsupportedReasons.containsKey(r.columnId);
-            if (!unsupported && isFixedStorage(r)) {
+            if ("bit".equals(r.typeName) && !unsupported && !r.computed && !r.sparse && !r.columnSet) {
+                bitCols.add(r);
+            } else if (isFixedStorage(r) && !r.computed && !r.sparse && !r.columnSet) {
+                // Unsupported but fixed-storage columns (e.g. timestamp/rowversion) still
+                // occupy their bytes in the fixed area: keep them in fixedOrdered so the
+                // offsets of every later column stay correct. Their values are emitted as
+                // <skip:...> placeholders by RowDecoder/TypeCodec.
                 fixedOrdered.add(r);
             } else if (!isFixedStorage(r) && !r.computed && !r.sparse && !r.columnSet) {
                 variableSlots.add(r);
@@ -287,18 +300,38 @@ public final class MetaLoader {
             }
         }
         fixedOrdered.sort(Comparator.comparingInt(o -> o.columnId));
+        bitCols.sort(Comparator.comparingInt(o -> o.columnId));
         variableSlots.sort(Comparator.comparingInt(o -> o.columnId));
         unsupportedRemainder.sort(Comparator.comparingInt(o -> o.columnId));
 
-        // Compute fixed offsets. Bit columns are NOT packed in v1 (limitation: each bit = 1 byte).
+        // Compute fixed offsets with bit packing: walk non-bit fixed columns in
+        // column_id order accumulating offsets; the packed bit group claims its bytes
+        // at the position of the first bit column, shifting later columns right.
         Map<Integer, Integer> fixedOffsets = new HashMap<>();
         Map<Integer, Integer> fixedLengths = new HashMap<>();
+        Map<Integer, Integer> bitPositions = new HashMap<>();
         int offset = 0;
+        int bitGroupStart = -1;
         for (RawCol r : fixedOrdered) {
-            int len = fixedStorageBytes(r);
+            if (!bitCols.isEmpty() && bitGroupStart < 0 && r.columnId > bitCols.get(0).columnId) {
+                bitGroupStart = offset;
+                offset += (bitCols.size() + 7) / 8;
+            }
             fixedOffsets.put(r.columnId, offset);
+            int len = fixedStorageBytes(r);
             fixedLengths.put(r.columnId, len);
             offset += len;
+        }
+        if (!bitCols.isEmpty() && bitGroupStart < 0) {
+            // No non-bit fixed column after the first bit column: group at the end.
+            bitGroupStart = offset;
+        }
+        int bitBytes = (bitCols.size() + 7) / 8;
+        for (int i = 0; i < bitCols.size(); i++) {
+            RawCol b = bitCols.get(i);
+            fixedOffsets.put(b.columnId, bitGroupStart + i / 8);
+            fixedLengths.put(b.columnId, 1);
+            bitPositions.put(b.columnId, i % 8);
         }
 
         Map<Integer, Integer> varIndex = new HashMap<>();
@@ -306,18 +339,25 @@ public final class MetaLoader {
             varIndex.put(variableSlots.get(i).columnId, i);
         }
 
-        // Build ColumnMeta list ordered by physical layout: supported fixed first,
-        // then every variable slot (including unsupported placeholders), then other
-        // unsupported columns that do not participate in simple in-row var decoding.
+        // Build ColumnMeta list ordered by physical layout: supported fixed columns
+        // (bit columns merged into the packed group, ordered by fixedOffset), then every
+        // variable slot (including unsupported placeholders), then other unsupported
+        // columns that do not participate in simple in-row var decoding.
         List<ColumnMeta> result = new ArrayList<>(raw.size());
-        for (RawCol r : fixedOrdered) {
+        List<RawCol> fixedWithBits = new ArrayList<>(fixedOrdered.size() + bitCols.size());
+        fixedWithBits.addAll(fixedOrdered);
+        fixedWithBits.addAll(bitCols);
+        fixedWithBits.sort(Comparator.comparingInt(o -> fixedOffsets.get(o.columnId)));
+        for (RawCol r : fixedWithBits) {
+            boolean supported = !unsupportedReasons.containsKey(r.columnId);
             result.add(new ColumnMeta(
                     r.columnId, r.name, r.systemTypeId, r.typeName,
                     r.maxLength, r.precision, r.scale, r.nullable,
                     true, fixedOffsets.get(r.columnId), fixedLengths.get(r.columnId),
                     -1, r.columnId - 1,
-                    true, null,
-                    pkIds.contains(r.columnId)));
+                    supported, unsupportedReasons.get(r.columnId),
+                    pkIds.contains(r.columnId),
+                    bitPositions.getOrDefault(r.columnId, -1)));
         }
         for (RawCol r : variableSlots) {
             String reason = unsupportedReasons.get(r.columnId);
@@ -371,6 +411,8 @@ public final class MetaLoader {
             case "real": return 4;
             case "float": return r.maxLength; // 4 or 8
             case "smallmoney": return 4;
+            case "timestamp":
+                return 8; // rowversion/timestamp: fixed 8-byte slot
             case "money": return 8;
             case "smalldatetime": return 4;
             case "datetime": return 8;

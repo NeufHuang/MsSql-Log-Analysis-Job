@@ -1,6 +1,7 @@
 package com.neuf.mssqllogsync.source;
 
 import com.neuf.mssqllogsync.meta.ColumnMeta;
+import com.neuf.mssqllogsync.decode.TypeCodec;
 import com.neuf.mssqllogsync.meta.TableMeta;
 
 import java.nio.charset.StandardCharsets;
@@ -120,24 +121,16 @@ public final class PkExtractor {
         return result;
     }
 
+    /**
+     * Decode a fixed-length PK value via {@link TypeCodec} so it matches the wire
+     * format of the same column decoded from INSERT/DELETE row images. A raw byte[]
+     * fallback here would make INSERT and UPDATE events carry different key
+     * representations (object identity vs value), breaking keyBy/pk routing,
+     * Kafka record keys, and enrich fetch parameter binding for decimal/char/
+     * binary/uniqueidentifier keys.
+     */
     private static Object decodeFixedValue(ColumnMeta col, byte[] buf, int offset, int len) {
-        switch (col.getTypeName().toLowerCase()) {
-            case "int":
-                return readI32LE(buf, offset);
-            case "bigint":
-                return readI64LE(buf, offset);
-            case "smallint":
-                return (int) readI16LE(buf, offset);
-            case "tinyint":
-                return buf[offset] & 0xFF;
-            case "uniqueidentifier":
-                return decodeGuid(buf, offset);
-            default:
-                // Fallback: return raw bytes for unknown fixed types
-                byte[] raw = new byte[len];
-                System.arraycopy(buf, offset, raw, 0, len);
-                return raw;
-        }
+        return TypeCodec.decode(col, buf, offset, len);
     }
 
     // =========================================================================
@@ -169,35 +162,8 @@ public final class PkExtractor {
     // Binary utilities
     // =========================================================================
 
-    private static short readI16LE(byte[] b, int off) {
-        return (short) ((b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8));
-    }
-
     private static int readI32LE(byte[] b, int off) {
         return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8)
                 | ((b[off + 2] & 0xFF) << 16) | ((b[off + 3] & 0xFF) << 24);
-    }
-
-    private static long readI64LE(byte[] b, int off) {
-        return ((long)(b[off] & 0xFF)) | (((long)(b[off + 1] & 0xFF)) << 8)
-                | (((long)(b[off + 2] & 0xFF)) << 16) | (((long)(b[off + 3] & 0xFF)) << 24)
-                | (((long)(b[off + 4] & 0xFF)) << 32) | (((long)(b[off + 5] & 0xFF)) << 40)
-                | (((long)(b[off + 6] & 0xFF)) << 48) | (((long)(b[off + 7] & 0xFF)) << 56);
-    }
-
-    private static int readU16LE(byte[] b, int off) {
-        return (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8);
-    }
-
-    private static String decodeGuid(byte[] buf, int off) {
-        long d1 = ((long) readI32LE(buf, off)) & 0xFFFFFFFFL;
-        int d2 = readU16LE(buf, off + 4);
-        int d3 = readU16LE(buf, off + 6);
-        return String.format("%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-                d1, d2, d3,
-                buf[off + 8] & 0xFF, buf[off + 9] & 0xFF,
-                buf[off + 10] & 0xFF, buf[off + 11] & 0xFF,
-                buf[off + 12] & 0xFF, buf[off + 13] & 0xFF,
-                buf[off + 14] & 0xFF, buf[off + 15] & 0xFF);
     }
 }

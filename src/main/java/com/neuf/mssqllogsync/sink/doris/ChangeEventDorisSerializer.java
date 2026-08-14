@@ -109,7 +109,7 @@ public final class ChangeEventDorisSerializer
         if (row == null) {
             row = new LinkedHashMap<>();
         }
-        DeleteOperation.addDeleteSign(row, true);
+        DeleteOperation.addDeleteSign(row, cfg.isEnableDelete());
         byte[] bytes = objectMapper.writeValueAsBytes(row);
         return DorisRecord.of(tableId, bytes);
     }

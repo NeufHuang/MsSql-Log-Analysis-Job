@@ -39,7 +39,11 @@ public final class TypeCodec {
             return ""; // zero-length variable value
         }
         switch (col.getTypeName()) {
-            case "bit":      return (buf[off] & 0x01) != 0;
+            case "bit": {
+                int bp = col.getBitPosition();
+                if (bp < 0) return (buf[off] & 0x01) != 0; // legacy unpacked metadata
+                return ((buf[off] >> bp) & 0x01) != 0;
+            }
             case "tinyint":  return buf[off] & 0xFF;
             case "smallint": return (int) (short) HexUtil.readU16LE(buf, off);
             case "int":      return HexUtil.readI32LE(buf, off);

@@ -122,6 +122,7 @@ public class DebeziumJsonSerializer implements ChangeEventSerializer {
         src.put("schema", event.getSchema());
         src.put("table", event.getTable());
         src.put("lsn", event.getLsn());
+        src.put("snapshot", event.isSnapshot() ? "true" : "false");
         src.put("txId", event.getTranId());
         // For raw partial UPDATE (no decoded changes, no enriched image), surface raw payload
         // so downstream consumers can still observe the change.
