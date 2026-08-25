@@ -1,3 +1,11 @@
+# 免责声明
+
+本项目仅用于**学习和研究**目的，旨在探索 SQL Server 事务日志解析与 CDC 同步技术。
+
+**作者不对本项目的正确性、完整性、可靠性做任何担保**。对于因使用本项目导致的任何直接或间接损失，包括但不限于生产事故、数据丢失、业务中断，作者不承担任何法律责任。
+
+**请勿在生产环境中使用**。如果你选择在生产环境中使用本项目，你需要自行承担所有风险与责任。
+
 # MsSql-Log-Analysis-Job (v3)
 
 基于 **Flink 1.20 + Java 11**，从 **SQL Server 2019/2022 Always On 只读副本**通过 `sys.fn_dblog()` 增量拉取事务日志，解码出 INSERT/UPDATE/DELETE 变更事件，并写入下游（Console / Kafka / Doris）。
@@ -396,3 +404,10 @@ docker exec mssql-2019 /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P 'T
 - [rainmakerho/RecoverDeletedDataSQL](https://github.com/rainmakerho/RecoverDeletedDataSQL)：删除数据恢复，借鉴 RowLog Contents 0/1 含义。
 - [shamvil89/DBA_LogReader](https://github.com/shamvil89/DBA_LogReader)：日志监控/报告思路，启发轮询节流策略。
 - [apache/doris-flink-connector](https://github.com/apache/doris-flink-connector)：Doris sink 基于其 `flink-doris-connector-1.20`。
+
+## 开源协议
+
+[Apache License 2.0](LICENSE)
+
+本项目使用 Apache License 2.0 开源协议，与 Apache Flink 保持一致。你可以在
+[LICENSE](LICENSE) 文件中查看完整协议文本。
