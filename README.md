@@ -89,6 +89,7 @@ docker run --rm --network host \
     -Dmssql.log.sync.parentFirst=true \
     -cp "/opt/flink/lib/*:/opt/flink/usrlib/mssql-log-analysis-job.jar" \
     com.neuf.mssqllogsync.MsSqlLogAnalysisJob /etc/mssql-log-sync/application.yaml'
+```
 
 生产环境用 Flink Standalone / K8s 时，以该镜像作为 JobManager / TaskManager 镜像，作业 jar 已内置在 `/opt/flink/usrlib/`。镜像不含 DB 凭据，配置通过 volume 挂载。
 
