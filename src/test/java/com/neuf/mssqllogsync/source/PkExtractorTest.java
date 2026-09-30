@@ -90,4 +90,16 @@ class PkExtractorTest {
         byte[] contents2 = new byte[]{0x16, 42, 0}; // too short
         assertNull(PkExtractor.extract(meta, contents2));
     }
+
+    @Test
+    void unsupportedFixedPkColumnYieldsNullInsteadOfPlaceholderKey() {
+        // A PK whose type has no wire-consistent codec (e.g. timestamp/rowversion)
+        // must fail extraction entirely — emitting "<skip:...>" as a key value would
+        // break keyBy routing, Kafka keys, and enrich parameter binding.
+        ColumnMeta rowver = new ColumnMeta(1, "Ver", 189, "timestamp", 8, 0, 0, false,
+                true, 0, 8, -1, 0, false, "unsupported_type:timestamp", true);
+        TableMeta meta = table(rowver);
+        byte[] contents2 = new byte[]{0x16, 1, 2, 3, 4, 5, 6, 7, 8};
+        assertNull(PkExtractor.extract(meta, contents2));
+    }
 }

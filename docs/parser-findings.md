@@ -46,14 +46,14 @@
 | ~~P1~~ | ~~TRUNCATE 静默漏数据~~ | **已修复（2026-08-13）+ Docker 实测**：事务名 `TRUNCATE TABLE` 检测；提交时默认 fail-fast（`source.onTruncate=fail`），`skip` 显式接受不一致。TRUNCATE 后 AllocUnitId 不变（实测），后续增量不受影响 |
 | ~~P1~~ | ~~datetimeoffset 反查丢 offset~~ | **已修复（2026-08-13）+ 单测 + Docker 实测**：`microsoft.sql.DateTimeOffset` 分支保留原始 offset，快照/direct/enrich 三路径一致 |
 | ~~P2~~ | ~~DDL 刷新失败无限重启循环~~ | **已修复（2026-08-13）**：两处 schema 刷新（主动/反应式）的 JDBC 调用包进 BackoffPolicy，瞬时故障被吸收 |
-| P1 | unsupported 列输出契约不一致 | direct decode 出 `<unsupported:...>` 占位符，enrichment 反查却含真实 LOB/XML 值 |
-| P1 | direct/enrichment 类型序列化不一致 | binary/XML/LOB 需统一序列化策略（datetime2/datetimeoffset/rowversion 已随上方修复统一） |
+| ~~P1~~ | ~~unsupported 列输出契约不一致~~ | **已修复（2026-09-28）**：direct/enrich/snapshot 三路径统一 `<skip:reason>`；`TypeCodec.decode` 残留的 `<unsupported:...>` 死分支改为 fail-fast（调用方必须先判 `isSupported`），`PkExtractor` 对 unsupported PK 列返回 null 而非占位符键。单测覆盖 |
+| P1 | direct/enrichment 类型序列化不一致 | binary/XML/LOB 需统一序列化策略（datetime2/datetimeoffset/rowversion 已随上方修复统一；unsupported 占位符方言已统一为 `<skip:>`） |
 | P1/P2 | no-PK 表 upsert 语义 | 已抑制 unsafe UPDATE；append-only/raw/dead-letter 模式未实现 |
 | P2 | 结构化 dead-letter 通道 | 见下方「DLQ 设计（未实现）」 |
 | P2 | savepoint 补偿形态不完整 | `isSavepointCompensation` 仅匹配 LOP_DELETE_ROWS+LCX_MARK_AS_GHOST 空内容补偿；UPDATE/DELETE 回滚的补偿记录会按正常事件发出（latest-state 下侥幸收敛）。Docker 实测仅覆盖 INSERT-only savepoint |
 | P2 | sp_rename 盲区 | 改名不触发 DDL 刷新双通道（事务名不匹配、NCol 不变），事件 schema/table 用旧名 → 按表名路由的 sink 落错表 |
-| P2 | changed-only UPDATE envelope 缺 PK 列 | after/before 只含 changedColumns，按 Debezium 惯例从 after 取 upsert 键的消费方拼不出完整行 |
-| P2 | 审查发现的其余生产风险 | DorisSchemaSync alterExistingTypes 每事件每列 DDL；ConfigLoader 静默忽略未知 YAML 字段；schemaSync 多 subtask 并发 DDL 竞态；singleInstance 锁在 Always On 只读副本未实测；对账仅有行数无内容校验；无生产量级压测基准（详见 2026-08-13 CodeAudit 报告 history://CodeAudit） |
+| ~~P2~~ | ~~changed-only UPDATE envelope 缺 PK 列~~ | **已修复（2026-09-28）+ 单测**：Debezium envelope 合成 before/after 时并入已知 PK 列（PK 自身在变更切片内时以新值为准）；Doris serializer 同步修复——changed-only UPDATE 此前会发出无内容空行，现输出 changedColumns 新值 + PK，且不再向事件行图就地追加 delete sign |
+| P2 | 审查发现的其余生产风险 | DorisSchemaSync alterExistingTypes 每事件每列 DDL；schemaSync 多 subtask 并发 DDL 竞态；singleInstance 锁在 Always On 只读副本未实测；对账仅有行数无内容校验；无生产量级压测基准（详见 2026-08-13 CodeAudit 报告 history://CodeAudit）。~~ConfigLoader 静默忽略未知 YAML 字段~~ **已修复（2026-09-28）+ 单测**：`StrictBeanConstructor` 递归校验所有 bean 映射键，未知/拼错选项启动即失败并报出类名与行号 |
 
 ## DLQ 设计（未实现，供后续批次参考）
 
@@ -82,7 +82,7 @@
 | Docker savepoint/回滚矩阵 | 整事务回滚、savepoint 回滚、多事务交错、提交过滤 | 见「Docker 验证」 |
 | Docker 类型矩阵 | money/datetime/smalldatetime/datetime2/bit NULL/binary 等 | 见「Docker 验证」 |
 | Docker DDL 矩阵 | ADD/DROP/ALTER COLUMN、索引构建 | 见「Docker 验证」 |
-| 单元测试 | 50 例，decode/type/tracker/enrich/serializer/config/schemaSync | `mvn test` 全绿 |
+| 单元测试 | 119 例，decode/type/tracker/enrich/serializer/config/schemaSync/snapshot | `mvn test` 全绿 |
 
 > 历史多轮 SQL Server 实测（baseId 616160/717170/818180/939390/949490/969690 等）的证据原始日志在 gitignored `tmp/test-output/` 下；持久化的可读结论已并入本文档。
 >

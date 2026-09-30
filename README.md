@@ -271,6 +271,8 @@ GO
 }
 ```
 
+changed-only 模式下未反查的 UPDATE，`before`/`after` 为按列变更合成的部分镜像，且**已知主键列会自动并入**（PK 本身在变更切片内时以新值为准），消费方可直接信封拼出 upsert 键。Doris sink 同理：changed-only UPDATE 发出「PK + 变更列新值」的部分行，pk-only DELETE 保证含 PK 列。
+
 UPDATE 在 `output.update.mode=full-image` 时由 `EnrichOperator` 反查补齐：
 
 ```json
@@ -369,6 +371,8 @@ SQL Server 的 `LOP_MODIFY_ROW` 对 UPDATE 只记录**发生变化的字节切�
 - **事务缓冲上限**：`source.transactionBuffer.maxActiveTransactions`（默认 1000）/ `maxEventsPerTransaction`（默认 10000）超限时作业 fail-fast（防止发出未提交数据）；超大事务请调大上限或审视事务规模。
 - **TRUNCATE TABLE**：fn_dblog 对 TRUNCATE 不产生逐行 DELETE 记录（extent 释放），下游会静默残留已删行。默认检测到 TRUNCATE 提交即任务 fail-fast（`source.onTruncate=fail`，错误信息含恢复指引）；`skip` 显式接受不一致。实测 TRUNCATE 后 AllocUnitId 不变，后续增量不受影响。
 - **sp_rename 改表名**：不触发 DDL 刷新（事务名/NCol 均不变），事件 `schema/table` 字段沿用旧名——按表名路由的 Kafka/Doris 消费方需自行处理改名映射。
+- **配置严格校验**：YAML 中出现未知/拼错的配置项（任意嵌套层级）会启动即失败并报出类名与行号，不会静默按默认值运行。升级版本后若旧选项被重命名/移除，需同步修改配置文件。
+- **unsupported 列输出契约**：LOB/computed/sparse/column_set/timestamp 等不支持列在三条路径（direct decode / enrich 反查 / snapshot）统一输出 `<skip:reason>` 占位符字符串；binary/XML/LOB 的真实值序列化策略仍待定。
 
 ## Docker 本地验证
 

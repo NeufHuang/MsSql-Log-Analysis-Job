@@ -29,10 +29,19 @@ public final class TypeCodec {
 
     private TypeCodec() {}
 
-    /** Decode a column whose bytes occupy {@code buf[off, off+len)}. */
+    /**
+     * Decode a column whose bytes occupy {@code buf[off, off+len)}.
+     *
+     * <p>Contract: unsupported columns must be handled by the caller with the unified
+     * {@code <skip:reason>} placeholder (RowDecoder / JdbcValueNormalizer) — never here.
+     * Reaching this method with an unsupported column is a wiring bug and fails fast
+     * rather than silently emitting a second, inconsistent placeholder dialect.
+     */
     public static Object decode(ColumnMeta col, byte[] buf, int off, int len) {
         if (!col.isSupported()) {
-            return "<unsupported:" + col.getUnsupportedReason() + ">";
+            throw new IllegalStateException("TypeCodec.decode called for unsupported column "
+                    + col.getName() + " (" + col.getUnsupportedReason()
+                    + "); callers must emit the <skip:...> placeholder instead");
         }
         if (len == 0 && (col.getTypeName().equals("varchar") || col.getTypeName().equals("nvarchar")
                 || col.getTypeName().equals("sysname"))) {

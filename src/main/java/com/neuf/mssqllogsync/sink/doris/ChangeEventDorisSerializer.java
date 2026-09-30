@@ -117,20 +117,42 @@ public final class ChangeEventDorisSerializer
     /**
      * Picks the appropriate row data from the event:
      * <ul>
-     *   <li>DELETE → {@code before} (falls back to {@code after}, then empty map)</li>
-     *   <li>INSERT → {@code after} (falls back to empty map)</li>
-     *   <li>UPDATE → {@code after} (falls back to {@code before}, then empty map)</li>
+     *   <li>DELETE → {@code before} (falls back to {@code after}, then PK-only map)</li>
+     *   <li>INSERT → {@code after} (falls back to PK-only map)</li>
+     *   <li>UPDATE → {@code after} (falls back to {@code before}, then changedColumns,
+     *       then PK-only map)</li>
      * </ul>
+     *
+     * <p>Whenever the picked map lacks known primary-key columns they are merged in
+     * first: a Doris upsert without the key columns would write an unreferencable row.
+     * The returned map is always a private copy — callers append the delete sign
+     * without mutating the event's own row maps.
      */
     private static Map<String, Object> pickRowData(ChangeEvent event) {
+        Map<String, Object> row;
         if (event.getOp() == OpType.DELETE) {
-            if (event.getBefore() != null) return event.getBefore();
-            if (event.getAfter() != null) return event.getAfter();
-            return new LinkedHashMap<>();
+            row = firstNonNull(event.getBefore(), event.getAfter());
+        } else {
+            row = firstNonNull(event.getAfter(), event.getBefore());
+            if (row == null && event.getChangedColumns() != null && !event.getChangedColumns().isEmpty()) {
+                // Changed-only UPDATE: emit the new values of the changed columns.
+                Map<String, Object> a = new LinkedHashMap<>();
+                event.getChangedColumns().forEach((k, v) -> a.put(k, v.getAfter()));
+                row = a;
+            }
         }
-        // INSERT or UPDATE
-        if (event.getAfter() != null) return event.getAfter();
-        if (event.getBefore() != null) return event.getBefore();
-        return new LinkedHashMap<>();
+        if (row == null) row = new LinkedHashMap<>();
+        else row = new LinkedHashMap<>(row);
+        Map<String, Object> pk = event.getPrimaryKey();
+        if (pk != null) {
+            for (Map.Entry<String, Object> e : pk.entrySet()) {
+                row.putIfAbsent(e.getKey(), e.getValue());
+            }
+        }
+        return row;
+    }
+
+    private static Map<String, Object> firstNonNull(Map<String, Object> a, Map<String, Object> b) {
+        return a != null ? a : b;
     }
 }

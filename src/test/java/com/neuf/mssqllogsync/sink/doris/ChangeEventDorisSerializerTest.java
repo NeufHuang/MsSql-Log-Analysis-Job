@@ -115,4 +115,32 @@ class ChangeEventDorisSerializerTest {
         assertTrue(body.contains("\"__DORIS_DELETE_SIGN__\":\"0\""),
                 "delete sign should be 0 when enableDelete=false: " + body);
     }
+
+    @Test
+    void changedOnlyUpdateUpsertCarriesPkColumnsAndNewValues() {
+        // A Doris upsert without the key columns would write an unreferencable row.
+        Map<String, ChangeEvent.ColumnChange> changed = new LinkedHashMap<>();
+        changed.put("Status", new ChangeEvent.ColumnChange("NEW", "PAID"));
+        ChangeEvent upd = ChangeEvent.updateColumns("dbo", "Orders",
+                "00000001:00000000:0003", "tx1", changed, null);
+        Map<String, Object> pk = new LinkedHashMap<>();
+        pk.put("Id", 42);
+        upd.setPrimaryKey(pk);
+
+        String body = new String(serialize(upd, multiTableCfg()).getRow());
+        assertTrue(body.contains("\"Id\":42"), "PK column missing from upsert row: " + body);
+        assertTrue(body.contains("\"Status\":\"PAID\""), "changed value missing: " + body);
+    }
+
+    @Test
+    void deleteWithoutBeforeImageStillCarriesPkForPkOnlyMode() {
+        ChangeEvent del = ChangeEvent.delete("dbo", "Orders", "00000001:00000000:0004", "tx1", null);
+        Map<String, Object> pk = new LinkedHashMap<>();
+        pk.put("Id", 99);
+        del.setPrimaryKey(pk);
+
+        String body = new String(serialize(del, multiTableCfg()).getRow());
+        assertTrue(body.contains("\"Id\":99"), "PK missing from pk-only DELETE row: " + body);
+        assertTrue(body.contains("__DORIS_DELETE_SIGN__"), "delete sign missing: " + body);
+    }
 }
