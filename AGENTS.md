@@ -83,7 +83,7 @@ Tests:
 mvn test
 ```
 
-Unit tests cover decoders, type codecs, transaction tracker, enrich operator, serializers, topic routing, Doris schema sync and config parsing (50 tests, all green). Runtime evidence against real SQL Server is captured under docs/ and ignored tmp/test-output/ files.
+Unit tests cover decoders, type codecs, transaction tracker, enrich operator, serializers, topic routing, Doris schema sync, snapshot bootstrap and config parsing (119 tests, all green). Runtime evidence against real SQL Server is captured under docs/ and ignored tmp/test-output/ files.
 
 ## Configuration and Secrets
 
@@ -153,10 +153,13 @@ Schema drift is not handled; metadata cache does not refresh after DDL such as A
 → **Fixed**: DDL transaction-name detection proactively refreshes configured table metadata on DDL commit; NCol mismatch triggers reactive reload via SchemaDriftException; JdbcRowFetcher statement cache invalidated. Verified live (baseId=939390/949490/969690).
 
 Direct decode and lazy enrichment have inconsistent output contracts for unsupported/special columns.
-→ **Open (P1)**: direct decode emits <unsupported:...> placeholders while enrichment returns real LOB/XML values. Needs one consistent policy.
+→ **Fixed (2026-09-28)**: unified `<skip:reason>` placeholder across direct decode / enrichment / snapshot; TypeCodec.decode now fails fast if called for an unsupported column (callers must check isSupported first), and PkExtractor refuses to build placeholder-valued keys.
 
 No-PK table UPDATE/upsert semantics are unsafe.
 → **Mitigated**: no-PK UPDATEs cannot be enriched and are not emitted as normal CDC; MetaLoader skips non-heap/clustered tables. Append-only/raw/dead-letter mode for no-PK tables is not implemented — document explicitly before use.
+
+Changed-only UPDATE envelopes lacked PK columns (consumers could not rebuild the upsert key from `after`).
+→ **Fixed (2026-09-28)**: DebeziumJsonSerializer merges known PK columns into synthesized changed-only before/after maps (PK values inside the decoded slice win); ChangeEventDorisSerializer likewise emits PK + changed-column new values for changed-only UPDATE upserts instead of an empty row, and copies row maps before appending the delete sign. Unit-tested (DebeziumJsonSerializerTest, ChangeEventDorisSerializerTest).
 
 ### Preferred repair order (aligned with synchronization constraints):
 
@@ -172,7 +175,7 @@ Type codecs: fix money, datetime, smalldatetime, bit NULL, datetime2 serializati
 
 Metadata/schema drift: refresh metadata or fail clearly on unsupported DDL. → Done (proactive + reactive, live verified).
 
-Output contract: define consistent behavior for unsupported/computed/rowversion/sparse/LOB fields. → Open (P1).
+Output contract: define consistent behavior for unsupported/computed/rowversion/sparse/LOB fields. → Done (2026-09-28): single `<skip:reason>` placeholder across direct decode / enrichment / snapshot; TypeCodec fails fast on mis-wiring; binary/XML/LOB value-level serialization policy still open.
 
 Document physical semantics: MERGE expansion, trigger side effects, FK cascades, PK update as DELETE+INSERT, pk-only DELETE. → Open (P2).
 

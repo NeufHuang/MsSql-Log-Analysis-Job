@@ -40,8 +40,9 @@ import java.util.Map;
  *   <li>For UPDATE events that could not be enriched into a full image (downgrade path),
  *       {@code before}/{@code after} are best-effort: {@code before} reflects decoded old
  *       column values when present, {@code after} reflects decoded new column values.
- *       When both are unavailable (raw partial UPDATE), an extra {@code raw} field is
- *       attached under {@code source.raw} for debugging.</li>
+ *       Known primary-key columns are merged into both maps so consumers can rebuild the
+ *       upsert key from the envelope alone. When both are unavailable (raw partial UPDATE),
+ *       an extra {@code raw} field is attached under {@code source.raw} for debugging.</li>
  *   <li>The Kafka record key is the JSON of the PK map; null when no PK is known.</li>
  * </ul>
  */
@@ -92,9 +93,9 @@ public class DebeziumJsonSerializer implements ChangeEventSerializer {
     private Map<String, Object> buildBefore(ChangeEvent event) {
         if (event.getBefore() != null) return event.getBefore();
         // For column-level UPDATE with decoded changes, synthesize a partial before-map.
-        if (event.getOp() == OpType.UPDATE && event.getChangedColumns() != null
-                && !event.getChangedColumns().isEmpty()) {
+        if (isColumnLevelUpdate(event)) {
             Map<String, Object> b = new LinkedHashMap<>();
+            mergeKnownKeysFirst(b, event);
             event.getChangedColumns().forEach((k, v) -> b.put(k, v.getBefore()));
             return b;
         }
@@ -103,13 +104,34 @@ public class DebeziumJsonSerializer implements ChangeEventSerializer {
 
     private Map<String, Object> buildAfter(ChangeEvent event) {
         if (event.getAfter() != null) return event.getAfter();
-        if (event.getOp() == OpType.UPDATE && event.getChangedColumns() != null
-                && !event.getChangedColumns().isEmpty()) {
+        if (isColumnLevelUpdate(event)) {
             Map<String, Object> a = new LinkedHashMap<>();
+            mergeKnownKeysFirst(a, event);
             event.getChangedColumns().forEach((k, v) -> a.put(k, v.getAfter()));
             return a;
         }
         return null;
+    }
+
+    /** Column-level UPDATE: no full image, but decoded per-column changes exist. */
+    private static boolean isColumnLevelUpdate(ChangeEvent event) {
+        return event.getOp() == OpType.UPDATE && event.getAfter() == null && event.getBefore() == null
+                && event.getChangedColumns() != null && !event.getChangedColumns().isEmpty();
+    }
+
+    /**
+     * Put known primary-key values at the front of a synthesized changed-only row map.
+     * Consumers that rebuild the upsert key from {@code after} (the Debezium convention)
+     * must not have to parse the Kafka record key or a separate field just to know
+     * WHICH row changed. Changed columns still overwrite these keys when the PK itself
+     * was part of the decoded slice.
+     */
+    private static void mergeKnownKeysFirst(Map<String, Object> row, ChangeEvent event) {
+        Map<String, Object> pk = event.getPrimaryKey();
+        if (pk == null || pk.isEmpty()) return;
+        for (Map.Entry<String, Object> e : pk.entrySet()) {
+            if (!row.containsKey(e.getKey())) row.put(e.getKey(), e.getValue());
+        }
     }
 
     private Map<String, Object> buildSource(ChangeEvent event) {

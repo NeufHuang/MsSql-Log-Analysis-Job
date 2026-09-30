@@ -4,7 +4,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.Construct;
 import org.yaml.snakeyaml.constructor.Constructor;
+import org.yaml.snakeyaml.introspector.Property;
+import org.yaml.snakeyaml.nodes.Node;
+import org.yaml.snakeyaml.nodes.NodeId;
+import org.yaml.snakeyaml.nodes.NodeTuple;
+import org.yaml.snakeyaml.nodes.Tag;
 
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -36,8 +42,126 @@ import java.util.Map;
  * <p>After loading, every {@code String} field is scanned for {@code REPLACE-*}
  * placeholders; if any survive, startup is aborted with a friendly hint. This
  * guarantees the bundled template never accidentally runs in production.
+ *
+ * <p>Unknown YAML keys (typos like {@code batchSize}, or options renamed/moved
+ * between versions) fail startup instead of being silently ignored — see
+ * {@link StrictBeanConstructor}.
  */
 public final class ConfigLoader {
+
+    /**
+     * SnakeYAML bean constructor that rejects mapping keys with no matching
+     * property on the target class. Plain {@link Constructor} drops such keys
+     * silently, so a misspelled or stale config option would run with default
+     * values while the operator believes it took effect.
+     *
+     * <p>Works by wrapping the MAPPING node-id constructor: every bean mapping
+     * (root and nested) is dispatched through it, its concrete type resolved the
+     * same way SnakeYAML does (class-tag lookup for the root, property-type
+     * pre-resolution for children), then each scalar key is verified against the
+     * bean's readable properties before stock construction proceeds. Plain Map /
+     * Collection payloads are passed through unchecked.
+     */
+    static final class StrictBeanConstructor extends Constructor {
+
+        StrictBeanConstructor(Class<?> rootType, LoaderOptions loaderOptions) {
+            super(rootType, loaderOptions);
+            Construct original = yamlClassConstructors.get(NodeId.mapping);
+            if (original instanceof ConstructMapping) {
+                yamlClassConstructors.put(NodeId.mapping, new StrictMapping((ConstructMapping) original));
+            }
+        }
+
+        /** Resolve the bean class for a mapping node the way ConstructMapping.construct does. */
+        private Class<?> beanTypeFor(org.yaml.snakeyaml.nodes.MappingNode mn, Construct delegate) {
+            Class<?> t = mn.getType();
+            if (t != null && t != Object.class) return t; // property type already set by parent step
+            Tag tag = mn.getTag();
+            Class<?> byTag = typeTags.get(tag);
+            if (byTag != null) return byTag;
+            try {
+                String value = tag.getValue();
+                String name = value.startsWith(Tag.PREFIX)
+                        ? value.substring(Tag.PREFIX.length()) : value;
+                return getClassForName(name);
+            } catch (ClassNotFoundException e) {
+                return null; // not a bean mapping — leave to the delegate
+            }
+        }
+
+        /** Property lookup mirroring ConstructMapping.getProperty (null when absent). */
+        private Property findProperty(Class<?> type, String name) {
+            org.yaml.snakeyaml.TypeDescription td = typeDefinitions.get(type);
+            if (td != null) {
+                Property p = td.getProperty(name);
+                if (p != null) return p;
+            }
+            try {
+                for (Property p : getPropertyUtils().getProperties(type)) {
+                    if (p.getName().equals(name)) return p;
+                }
+            } catch (RuntimeException e) {
+                return null;
+            }
+            return null;
+        }
+
+        private final class StrictMapping implements Construct {
+            private final ConstructMapping delegate;
+
+            StrictMapping(ConstructMapping delegate) { this.delegate = delegate; }
+
+            @Override
+            public Object construct(Node node) {
+                checkKeys(node);
+                return delegate.construct(node);
+            }
+
+            @Override
+            public void construct2ndStep(Node node, Object object) {
+                checkKeys(node);
+                delegate.construct2ndStep(node, object);
+            }
+
+            private void checkKeys(Node node) {
+                if (!(node instanceof org.yaml.snakeyaml.nodes.MappingNode)) return;
+                org.yaml.snakeyaml.nodes.MappingNode mn = (org.yaml.snakeyaml.nodes.MappingNode) node;
+                Class<?> beanType = beanTypeFor(mn, delegate);
+                if (beanType == null || beanType == Object.class
+                        || Map.class.isAssignableFrom(beanType)
+                        || java.util.Collection.class.isAssignableFrom(beanType)) {
+                    return; // plain data map / list-of-maps — keys are values, not options
+                }
+                for (NodeTuple tuple : mn.getValue()) {
+                    Node keyNode = tuple.getKeyNode();
+                    if (!(keyNode instanceof org.yaml.snakeyaml.nodes.ScalarNode)) continue;
+                    String name = ((org.yaml.snakeyaml.nodes.ScalarNode) keyNode).getValue();
+                    if (findProperty(beanType, name) == null) {
+                        throw new UnknownPropertyException(beanType, name, keyNode.getStartMark(),
+                                "Unknown configuration property '" + name + "' on class: "
+                                        + beanType.getName() + " at line "
+                                        + (keyNode.getStartMark().getLine() + 1)
+                                        + ". Fix the typo or remove the obsolete option.");
+                    }
+                }
+            }
+        }
+    }
+
+    /** Thrown for unknown config keys; message surfaces through Yaml load. */
+    static final class UnknownPropertyException extends org.yaml.snakeyaml.error.YAMLException {
+        private static final long serialVersionUID = 1L;
+        final Class<?> beanType;
+        final String propertyName;
+        final org.yaml.snakeyaml.error.Mark mark;
+        UnknownPropertyException(Class<?> beanType, String propertyName,
+                                 org.yaml.snakeyaml.error.Mark mark, String message) {
+            super(message);
+            this.beanType = beanType;
+            this.propertyName = propertyName;
+            this.mark = mark;
+        }
+    }
 
     private static final Logger LOG = LoggerFactory.getLogger(ConfigLoader.class);
 
@@ -54,12 +178,15 @@ public final class ConfigLoader {
      *                     resolution chain documented on the class.
      */
     public static SyncConfig load(String explicitPath) throws IOException {
-        Yaml yaml = new Yaml(new Constructor(SyncConfig.class, new LoaderOptions()));
+        Yaml yaml = new Yaml(new StrictBeanConstructor(SyncConfig.class, new LoaderOptions()));
 
         Source source = resolveSource(explicitPath);
         SyncConfig cfg;
         try (InputStream in = source.open()) {
             cfg = yaml.loadAs(in, SyncConfig.class);
+        } catch (org.yaml.snakeyaml.error.YAMLException e) {
+            throw new IllegalStateException("Invalid configuration in " + source.describe() + ": "
+                    + e.getMessage(), e);
         }
         if (cfg == null) {
             throw new IOException("Config loaded from " + source.describe() + " is empty");

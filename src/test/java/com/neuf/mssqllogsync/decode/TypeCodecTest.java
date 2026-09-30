@@ -95,4 +95,17 @@ class TypeCodecTest {
         System.arraycopy(b, 0, out, a.length, b.length);
         return out;
     }
+
+    @Test
+    void unsupportedColumnFailsFastInsteadOfSecondPlaceholderDialect() {
+        // Unified output contract: callers (RowDecoder / JdbcValueNormalizer) emit the
+        // single <skip:reason> placeholder. TypeCodec must never mint "<unsupported:...>".
+        ColumnMeta col = new ColumnMeta(3, "Blob", 241, "xml", -1, 0, 0, true,
+                false, -1, -1, 0, 2, false, "max_or_lob", false);
+        IllegalStateException thrown = org.junit.jupiter.api.Assertions.assertThrows(
+                IllegalStateException.class,
+                () -> TypeCodec.decode(col, new byte[]{1}, 0, 1));
+        org.junit.jupiter.api.Assertions.assertTrue(
+                thrown.getMessage().contains("<skip:"), thrown.getMessage());
+    }
 }

@@ -123,4 +123,72 @@ class DebeziumJsonSerializerTest {
         JsonNode root = M.readTree(ser.serializeValue(e));
         assertEquals("r", root.get("op").asText());
     }
+
+    @Test
+    void changedOnlyUpdateEnvelope_afterCarriesPkColumns() throws Exception {
+        // Consumers rebuild the upsert key from `after` (Debezium convention): the PK
+        // must be present even when only non-key columns were part of the decoded slice.
+        Map<String, ChangeEvent.ColumnChange> changed = new LinkedHashMap<>();
+        changed.put("Status", new ChangeEvent.ColumnChange("NEW", "PAID"));
+        ChangeEvent e = ChangeEvent.updateColumns("dbo", "SyncOrders", "lsn", "tx", changed, null);
+        Map<String, Object> pk = new LinkedHashMap<>();
+        pk.put("Id", 42);
+        e.setPrimaryKey(pk);
+
+        JsonNode root = M.readTree(ser.serializeValue(e));
+        assertEquals(42, root.get("after").get("Id").asInt(), "PK missing from changed-only after");
+        assertEquals("PAID", root.get("after").get("Status").asText());
+        assertEquals(42, root.get("before").get("Id").asInt(), "PK missing from changed-only before");
+        assertEquals("NEW", root.get("before").get("Status").asText());
+    }
+
+    @Test
+    void changedOnlyUpdateEnvelope_compositePkAllPresent() throws Exception {
+        Map<String, ChangeEvent.ColumnChange> changed = new LinkedHashMap<>();
+        changed.put("Qty", new ChangeEvent.ColumnChange(1, 5));
+        ChangeEvent e = ChangeEvent.updateColumns("dbo", "T", "lsn", "tx", changed, null);
+        Map<String, Object> pk = new LinkedHashMap<>();
+        pk.put("A", 1);
+        pk.put("B", "x");
+        e.setPrimaryKey(pk);
+
+        JsonNode after = M.readTree(ser.serializeValue(e)).get("after");
+        assertEquals(1, after.get("A").asInt());
+        assertEquals("x", after.get("B").asText());
+        assertEquals(5, after.get("Qty").asInt());
+    }
+
+    @Test
+    void changedOnlyUpdateEnvelope_pkInsideChangedSliceNotOverriddenByStaleKey() throws Exception {
+        // If a PK column itself was in the decoded slice, its change value wins over
+        // the event's recorded (pre-change) primaryKey map.
+        Map<String, ChangeEvent.ColumnChange> changed = new LinkedHashMap<>();
+        changed.put("Id", new ChangeEvent.ColumnChange(1, 2));
+        ChangeEvent e = ChangeEvent.updateColumns("dbo", "T", "lsn", "tx", changed, null);
+        Map<String, Object> pk = new LinkedHashMap<>();
+        pk.put("Id", 1);
+        e.setPrimaryKey(pk);
+
+        JsonNode root = M.readTree(ser.serializeValue(e));
+        assertEquals(1, root.get("before").get("Id").asInt());
+        assertEquals(2, root.get("after").get("Id").asInt());
+    }
+
+    @Test
+    void fullImageUpdateEnvelope_untouchedByPkMerge() throws Exception {
+        Map<String, Object> before = new LinkedHashMap<>();
+        before.put("Id", 1);
+        before.put("S", "a");
+        Map<String, Object> after = new LinkedHashMap<>();
+        after.put("Id", 1);
+        after.put("S", "b");
+        ChangeEvent e = ChangeEvent.updateFull("dbo", "T", "lsn", "tx", before, after);
+        Map<String, Object> pk = new LinkedHashMap<>();
+        pk.put("Id", 999); // must NOT leak into full images
+        e.setPrimaryKey(pk);
+
+        JsonNode root = M.readTree(ser.serializeValue(e));
+        assertEquals(1, root.get("after").get("Id").asInt());
+        assertEquals(1, root.get("before").get("Id").asInt());
+    }
 }

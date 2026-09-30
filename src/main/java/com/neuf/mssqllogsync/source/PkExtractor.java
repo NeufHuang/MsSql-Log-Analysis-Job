@@ -113,6 +113,7 @@ public final class PkExtractor {
             ColumnMeta col = pkCols.get(i);
             int len = col.getFixedLength();
             if (offset + len > c2.length) return null; // truncated
+            if (!col.isSupported()) return null; // no wire-consistent representation possible
 
             result[i] = decodeFixedValue(col, c2, offset, len);
             if (result[i] == null) return null; // unsupported type
@@ -143,6 +144,7 @@ public final class PkExtractor {
             return null;
         }
         ColumnMeta col = pkCols.get(0);
+        if (!col.isSupported()) return null; // no wire-consistent representation possible
         if (c2.length <= VAR_HEADER_LEN) return null;
 
         int keyLen = c2.length - VAR_HEADER_LEN;
