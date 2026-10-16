@@ -54,6 +54,12 @@ public final class RowDecoder {
             return null;
         }
         int tagA = row[0] & 0xFF;
+        // TagA bit0 marks a CD/compressed record (ROW/PAGE compression). Those rows
+        // use a completely different layout (CD array + regions) and are decoded by
+        // CompressedRowDecoder. Verified on SQL Server 2019.
+        if ((tagA & 0x01) != 0) {
+            return CompressedRowDecoder.decode(meta, row);
+        }
         int recordType = (tagA & TAG_A_TYPE_MASK) >>> 1;
         // 0 = primary, 6 = ghost data, 7 = ghost version (all have primary FixedVar layout)
         if (recordType != 0 && recordType != 6 && recordType != 7) {

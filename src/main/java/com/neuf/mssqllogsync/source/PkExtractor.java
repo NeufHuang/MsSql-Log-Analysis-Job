@@ -81,6 +81,15 @@ public final class PkExtractor {
         if (!meta.hasPrimaryKey()) return null;
 
         List<ColumnMeta> pkCols = meta.getPrimaryKeyColumns();
+
+        // CD/compressed index record (ROW/PAGE compressed table): TagA bit0 set.
+        // SQL Server writes only the key columns into this fragment as a CD record
+        // ([TagA][TagB=count][CD array][inline values]); a single-column INT PK shows
+        // up as 19 01 12 81. Verified on SQL Server 2019.
+        if ((contents2[0] & 0x01) != 0) {
+            return extractCompressed(pkCols, contents2);
+        }
+
         int flag = contents2[0] & 0xFF;
 
         if (flag == FLAG_FIXED) {
@@ -96,9 +105,84 @@ public final class PkExtractor {
      * Fast-path: extracts a single INT PK. Returns null on failure.
      */
     public static Integer extractSingleIntPk(byte[] contents2) {
-        if (contents2 == null || contents2.length < 5) return null;
+        if (contents2 == null || contents2.length < 4) return null;
+        // CD-record form: TagA bit0 set, single column, nibble 2 (inline 1 byte), int value.
+        if ((contents2[0] & 0x01) != 0) {
+            int count = contents2[1] & 0xFF;
+            int nibble = ((contents2[1] & 0x80) == 0 && count == 1) ? (contents2[2] & 0x0F) : -1;
+            if (nibble != 2) return null; // only the single-inline-byte INT form
+            // CD numerics are bias-inflated: (byte)(0x81 - 0x80) = 1
+            return (int) (byte) (contents2[3] - 0x80);
+        }
         if ((contents2[0] & 0xFF) != FLAG_FIXED) return null;
+        if (contents2.length < 5) return null;
         return readI32LE(contents2, 1);
+    }
+
+    // =========================================================================
+    // CD (compressed) index-record decoding
+    // =========================================================================
+
+    /**
+     * Decodes a CD index-record fragment holding the key columns. Only inline nibble
+     * forms (nibble 1..9) are decodable here — NULL (0x0), long (0xA) and multi-column
+     * keys are rejected and fall back to the enriched path upstream.
+     */
+    private static Object[] extractCompressed(List<ColumnMeta> pkCols, byte[] c2) {
+        if (pkCols.size() != 1) {
+            return null; // composite compressed keys: not supported on the fast path
+        }
+        ColumnMeta col = pkCols.get(0);
+        if (!col.isSupported()) return null;
+        if (c2.length < 4) return null;
+
+        int count = c2[1] & 0xFF;
+        if ((c2[1] & 0x80) != 0 || count != 1) return null;
+        int nibble = c2[2] & 0x0F;
+        if (nibble < 1 || nibble > 9) return null;
+
+        int len = nibble - 1;
+        int off = 3;
+        if (off + len > c2.length) return null;
+
+        if (len == 0) {
+            // zero-length inline value: numeric 0 / empty string
+            return new Object[]{TypeCodec.decode(col, new byte[widthOf(col)], 0, widthOf(col))};
+        }
+        byte[] value = java.util.Arrays.copyOfRange(c2, off, off + len);
+        // Numeric CD values are bias-inflated big-endian; inflate to the raw
+        // little-endian storage before handing to TypeCodec.
+        switch (col.getTypeName()) {
+            case "tinyint":
+            case "smallint":
+            case "int":
+            case "bigint":
+            case "smallmoney":
+            case "money": {
+                long v = com.neuf.mssqllogsync.decode.CompressedNumeric.inflate(value);
+                byte[] raw = new byte[widthOf(col)];
+                for (int i = 0; i < raw.length; i++) {
+                    raw[i] = (byte) (v >>> (8 * i));
+                }
+                return new Object[]{TypeCodec.decode(col, raw, 0, raw.length)};
+            }
+            default:
+                return new Object[]{TypeCodec.decode(col, value, 0, value.length)};
+        }
+    }
+
+    private static int widthOf(ColumnMeta col) {
+        switch (col.getTypeName()) {
+            case "tinyint":
+                return 1;
+            case "smallint":
+            case "smallmoney":
+                return 2;
+            case "int":
+                return 4;
+            default:
+                return 8;
+        }
     }
 
     // =========================================================================

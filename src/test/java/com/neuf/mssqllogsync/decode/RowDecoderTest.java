@@ -107,6 +107,34 @@ class RowDecoderTest {
         assertNull(RowDecoder.decode(meta, new byte[] {0x10, 0, 8}));
     }
 
+    @Test
+    void routesCompressedRecordsToCompressedDecoder() {
+        // t_page (PAGE compression) captured from SQL Server 2019: 6 columns,
+        // CD record flag TagA bit0 = 1.
+        TableMeta meta = table(List.of(
+                fixed(1, "Id", "int", 56, 0, 4),
+                var(2, "Name", "nvarchar", 231, 400, 0, true, null),
+                fixed(3, "Amount", "decimal", 106, 4, 9),
+                fixed(4, "Price", "money", 60, 13, 8),
+                fixed(5, "Active", "bit", 104, 21, 1),
+                fixed(6, "Ts", "datetime2", 42, 22, 8)
+        ));
+        StringBuilder sb = new StringBuilder("2106A2569B81C41EDC8C54BADE68B1CB7CFD7669404A0B010100C900");
+        for (int i = 0; i < 200; i++) sb.append("41");
+        sb.append("10");
+        byte[] cd = new byte[sb.length() / 2];
+        for (int i = 0; i < cd.length; i++) {
+            cd[i] = (byte) Integer.parseInt(sb.substring(2 * i, 2 * i + 2), 16);
+        }
+
+        Map<String, Object> decoded = RowDecoder.decode(meta, cd);
+
+        assertEquals(1, decoded.get("Id"));
+        assertEquals("A".repeat(200), decoded.get("Name"));
+        assertEquals(new java.math.BigDecimal("98765.4321"), decoded.get("Price"));
+        assertEquals(Boolean.TRUE, decoded.get("Active"));
+    }
+
     private static TableMeta table(List<ColumnMeta> columns) {
         return new TableMeta(1L, 2L, 3L, "dbo", "T", columns);
     }

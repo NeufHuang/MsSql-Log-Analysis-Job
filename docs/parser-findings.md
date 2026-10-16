@@ -33,6 +33,7 @@
 | DDL/schema drift | **已修复 + Docker 实测** | 事务名检测主动刷新 + NCol 不匹配反应式 `SchemaDriftException` 重载；`JdbcRowFetcher` 语句缓存失效。Docker 实测 ADD/ALTER/DROP 全过；修复了「冷启动消费 ADD COLUMN 前历史记录触发无限重启」bug（少列记录宽容解码，缺失列填 null，`RowDecoderTest.toleratesLegacyRowWithFewerColumnsAfterRefresh`） |
 | Doris schema sync | **已实现（best-effort）** | FE MySQL/JDBC 协议 `ADD/MODIFY COLUMN`，`ignoreFailures` 控制失败容忍 |
 | 事务缓冲上限 | **可配置** | `source.transactionBuffer.{maxActiveTransactions,maxEventsPerTransaction}`；超限 fail-fast（防泄漏未提交数据），`transactionBufferOverflow` metric 计数 |
+| ROW/PAGE 压缩表解码 | **已实现（2026-10-16）+ 单元夹具 + 实机 E2E** | `decode/` 新增 `CdRecordParser`/`CompressedRowDecoder`/`CompressedNumeric`/`ScsuDecoder`；`RowDecoder` 按 TagA bit0 分派；`PkExtractor` 支持压缩索引记录（`190112AA`→42）。29 项新测试（全部 SQL Server 2019 实机字节夹具）；Docker 端到端 INSERT/UPDATE/DELETE 三路径与源表逐列一致。**未覆盖**：datetimeoffset 的 CD 形态（`<skip:datetimeoffset-cd-unsupported>`）、nvarchar(MAX)/row-overflow、压缩表 MODIFY_ROW/C0C1 切片的部分列解码（走 enrich 契约）、复合压缩键 |
 | Doris 多表 | **已实现** | `multiTable=true` 按 `{db}.{event.table}` 路由；`false` + 多源表启动 fail-fast 防串表 |
 | 全量快照（bootstrap） | **已实现 + Docker 实测** | `source.snapshot.enabled`：锚点 LSN + 分片游标同文档原子进 checkpoint；主键顺序分片扫描；快照完成从锚点重放日志；SIGKILL 断点续扫、快照期间变更重放、done 不重扫三场景 Docker 实测通过（2026-08-13）。无主键表 fail-fast |
 
@@ -82,7 +83,7 @@
 | Docker savepoint/回滚矩阵 | 整事务回滚、savepoint 回滚、多事务交错、提交过滤 | 见「Docker 验证」 |
 | Docker 类型矩阵 | money/datetime/smalldatetime/datetime2/bit NULL/binary 等 | 见「Docker 验证」 |
 | Docker DDL 矩阵 | ADD/DROP/ALTER COLUMN、索引构建 | 见「Docker 验证」 |
-| 单元测试 | 119 例，decode/type/tracker/enrich/serializer/config/schemaSync/snapshot | `mvn test` 全绿 |
+| 单元测试 | 148 例，decode/type/tracker/enrich/serializer/config/schemaSync/snapshot/压缩表 | `mvn test` 全绿 |
 
 > 历史多轮 SQL Server 实测（baseId 616160/717170/818180/939390/949490/969690 等）的证据原始日志在 gitignored `tmp/test-output/` 下；持久化的可读结论已并入本文档。
 >
