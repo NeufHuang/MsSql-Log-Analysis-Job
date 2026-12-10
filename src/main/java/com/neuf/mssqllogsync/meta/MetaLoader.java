@@ -261,8 +261,11 @@ public final class MetaLoader {
         Map<Integer, String> unsupportedReasons = new HashMap<>();
         for (RawCol r : raw) {
             if (r.computed) { unsupportedReasons.put(r.columnId, "computed"); continue; }
-            if (r.sparse)   { unsupportedReasons.put(r.columnId, "sparse"); continue; }
             if (r.columnSet){ unsupportedReasons.put(r.columnId, "column_set"); continue; }
+            // SPARSE columns are NOT unsupported: their values travel in the sparse vector
+            // (var slot column_id 5) and are decoded by SparseColumnDecoder. They are
+            // deliberately kept out of the fixed/variable slot lists because they occupy
+            // neither: the vector slot already carries every present sparse value.
             if (!SUPPORTED_TYPES.contains(r.typeName)) {
                 unsupportedReasons.put(r.columnId, "unsupported_type:" + r.typeName);
                 continue;
@@ -285,6 +288,10 @@ public final class MetaLoader {
         List<RawCol> unsupportedRemainder = new ArrayList<>();
         for (RawCol r : raw) {
             boolean unsupported = unsupportedReasons.containsKey(r.columnId);
+            if (r.sparse) {
+                // Handled by the sparse vector; no row slot of its own.
+                continue;
+            }
             if ("bit".equals(r.typeName) && !unsupported && !r.computed && !r.sparse && !r.columnSet) {
                 bitCols.add(r);
             } else if (isFixedStorage(r) && !r.computed && !r.sparse && !r.columnSet) {
@@ -371,6 +378,21 @@ public final class MetaLoader {
                     pkIds.contains(r.columnId)));
             if (!supported) {
                 LOG.warn("Column {}.{} unsupported in v1: {}", objectId, r.name, reason);
+            }
+        }
+        for (RawCol r : raw) {
+            if (!r.sparse) continue;
+            boolean typeOk = SUPPORTED_TYPES.contains(r.typeName) && !isVarMaxOrLob(r);
+            String reason = typeOk ? null : ("unsupported_type:" + r.typeName);
+            result.add(new ColumnMeta(
+                    r.columnId, r.name, r.systemTypeId, r.typeName,
+                    r.maxLength, r.precision, r.scale, r.nullable,
+                    false, -1, -1,
+                    -1, r.columnId - 1,
+                    typeOk, reason,
+                    pkIds.contains(r.columnId), -1, true));
+            if (!typeOk) {
+                LOG.warn("Sparse column {}.{} has unsupported type {}", objectId, r.name, r.typeName);
             }
         }
         for (RawCol r : unsupportedRemainder) {

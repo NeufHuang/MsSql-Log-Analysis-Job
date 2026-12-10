@@ -33,6 +33,7 @@ public class ColumnMeta implements Serializable {
     private final String unsupportedReason;
     private final int bitPosition;      // 0-based bit index in packed byte; -1 = non-bit
     private final boolean primaryKey;   // true => part of the table's primary key
+    private final boolean sparse;       // true => SPARSE column, serialized via the sparse vector
 
     public ColumnMeta(int columnId, String name, int systemTypeId, String typeName,
                       int maxLength, int precision, int scale, boolean nullable,
@@ -68,6 +69,34 @@ public class ColumnMeta implements Serializable {
         this.unsupportedReason = unsupportedReason;
         this.primaryKey = primaryKey;
         this.bitPosition = bitPosition;
+        this.sparse = false;
+    }
+
+    /** Full constructor, including the sparse flag. */
+    public ColumnMeta(int columnId, String name, int systemTypeId, String typeName,
+                      int maxLength, int precision, int scale, boolean nullable,
+                      boolean isFixed, int fixedOffset, int fixedLength,
+                      int varIndex, int nullBitPosition,
+                      boolean supported, String unsupportedReason,
+                      boolean primaryKey, int bitPosition, boolean sparse) {
+        this.columnId = columnId;
+        this.name = name;
+        this.systemTypeId = systemTypeId;
+        this.typeName = typeName;
+        this.maxLength = maxLength;
+        this.precision = precision;
+        this.scale = scale;
+        this.nullable = nullable;
+        this.isFixed = isFixed;
+        this.fixedOffset = fixedOffset;
+        this.fixedLength = fixedLength;
+        this.varIndex = varIndex;
+        this.nullBitPosition = nullBitPosition;
+        this.supported = supported;
+        this.unsupportedReason = unsupportedReason;
+        this.primaryKey = primaryKey;
+        this.bitPosition = bitPosition;
+        this.sparse = sparse;
     }
 
     public int getColumnId() { return columnId; }
@@ -88,4 +117,25 @@ public class ColumnMeta implements Serializable {
     public boolean isSupported() { return supported; }
     public String getUnsupportedReason() { return unsupportedReason; }
     public boolean isPrimaryKey() { return primaryKey; }
+    /** True for a SPARSE column: its value lives in the sparse vector, not in the row body. */
+    public boolean isSparse() { return sparse; }
+
+    /**
+     * True when this column owns no physical row slot at all: no NCol entry, no fixed
+     * bytes, no VarOffsetArray entry.
+     *
+     * <p>SPARSE columns are excluded here because they are handled (and skipped) by name
+     * in the decoder; this predicate covers the remaining slot-less kinds, chiefly
+     * COLUMN_SET. Verified on SQL Server 2019: a table with three ordinary/sparse columns
+     * plus one COLUMN_SET writes NCol=1, and marking it as if it consumed a slot shifts
+     * every subsequent column by one.
+     */
+    public boolean hasNoRowSlot() {
+        return isColumnSet();
+    }
+
+    /** True for a COLUMN_SET column (xml COLUMN_SET FOR ALL_SPARSE_COLUMNS). */
+    public boolean isColumnSet() {
+        return !supported && "column_set".equals(unsupportedReason);
+    }
 }

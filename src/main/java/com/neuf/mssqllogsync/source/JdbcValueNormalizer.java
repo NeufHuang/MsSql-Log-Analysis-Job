@@ -34,11 +34,15 @@ final class JdbcValueNormalizer {
      * @return value shaped like {@code TypeCodec.decode(...)} for the same column
      */
     static Object normalize(ColumnMeta col, Object jdbc) {
-        if (jdbc == null) return null;
+        // Unsupported columns are placeholders regardless of the JDBC value, so this must
+        // be checked BEFORE the null short-circuit. A COLUMN_SET is NULL for rows where no
+        // sparse column is set; returning null there while the log decoder returns
+        // <skip:column_set> would make snapshot and streaming disagree on the same row.
         if (!col.isSupported()) {
             // Match direct decode: unsupported columns are placeholders, never real values.
             return "<skip:" + col.getUnsupportedReason() + ">";
         }
+        if (jdbc == null) return null;
         switch (col.getTypeName()) {
             case "binary":
             case "varbinary":

@@ -32,7 +32,22 @@ public class TableMeta implements Serializable {
         this.schemaName = schemaName;
         this.tableName = tableName;
         this.columnsPhysical = Collections.unmodifiableList(columnsPhysical);
-        this.columnCount = columnsPhysical.size();
+        // A row's trailing NCol counts only columns that own a real FixedVar slot.
+        // Two kinds own none:
+        //   - SPARSE: values live inside the sparse vector (var slot column_id 5).
+        //     Verified on SQL Server 2019: dbo.sp1 with 6 columns (id, pad and four SPARSE
+        //     columns) writes NCol=2.
+        //   - COLUMN_SET: an xml COLUMN_SET FOR ALL_SPARSE_COLUMNS view over those same
+        //     values. Verified on SQL Server 2019: dbo.cs1 with 4 columns
+        //     (id, s_int SPARSE, s_vc SPARSE, cs COLUMN_SET) writes NCol=1.
+        // Counting either one makes every row look like schema drift.
+        int slots = 0;
+        for (ColumnMeta c : columnsPhysical) {
+            if (!c.isSparse() && !c.hasNoRowSlot()) {
+                slots++;
+            }
+        }
+        this.columnCount = slots;
         this.enrichPlan = EnrichPlan.compute(this.columnsPhysical);
     }
 

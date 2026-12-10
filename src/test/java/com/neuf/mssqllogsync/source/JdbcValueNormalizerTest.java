@@ -111,4 +111,19 @@ class JdbcValueNormalizerTest {
         assertEquals(dto.getOffsetDateTime().toString(), out.toString());
         assertTrue(out.toString().endsWith("+05:30"));
     }
+
+    @Test
+    void unsupportedColumnIsPlaceholderEvenWhenJdbcValueIsNull() {
+        // dbo.cs1 row 2: no sparse column set, so SELECT cs returns NULL. The log decoder
+        // reports <skip:column_set> for the same row; snapshot must agree, otherwise the
+        // two paths disagree on identical data. Verified against SQL Server 2019.
+        ColumnMeta cs = col("xml", 241, 0, false, "column_set");
+        assertEquals("<skip:column_set>", JdbcValueNormalizer.normalize(cs, null));
+    }
+
+    @Test
+    void unsupportedColumnIsPlaceholderWhenJdbcValuePresent() {
+        ColumnMeta cs = col("xml", 241, 0, false, "column_set");
+        assertEquals("<skip:column_set>", JdbcValueNormalizer.normalize(cs, "<s_int>7</s_int>"));
+    }
 }

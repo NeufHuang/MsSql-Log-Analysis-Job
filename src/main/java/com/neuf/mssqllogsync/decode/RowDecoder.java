@@ -6,6 +6,7 @@ import com.neuf.mssqllogsync.meta.TableMeta;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Arrays;
 import java.util.Map;
 
 /**
@@ -112,7 +113,8 @@ public final class RowDecoder {
 
         int varCount = 0;
         int[] varEndOffsets = new int[0];
-        int varDataStart = nullBmpOff + nullBmpLen;
+        int varRegionStart = nullBmpOff + nullBmpLen;   // first byte of the variable region (VarCount)
+        int varDataStart = varRegionStart;
         if (hasVar) {
             if (varDataStart + 2 > row.length) {
                 LOG.warn("Truncated row before VarCount, table={}", meta.fullName());
@@ -133,9 +135,50 @@ public final class RowDecoder {
 
         Map<String, Object> out = ChangeEvent.newRow();
         int maxNullBit = nullBmpLen * 8;
+        // SPARSE columns own no row slot: their values live in the sparse vector carried by
+        // the var slot whose column_id is 5. Seed them as null so "absent from the vector"
+        // means NULL, then let the vector pass fill in whatever is present.
+        for (ColumnMeta c : meta.getColumnsPhysical()) {
+            if (c.isSparse()) {
+                out.put(c.getName(), null);
+            }
+        }
+
+        // SPARSE columns share a single variable slot: the vector at column_id 5. That slot
+        // belongs to no column in the metadata, so the column loop below never visits it;
+        // it must be decoded once, up front, before any per-column work.
+        if (SparseColumnDecoder.isApplicable(meta) && hasVar && varCount > 0) {
+            // Slot 0 of the variable area is the sparse vector. Its VarOffsetArray entry
+            // (0x801F here) carries the ABSOLUTE end position; the slot starts right after
+            // the offset array, i.e. at varDataStart.
+            int slotStart = varDataStart;
+            int slotEnd = varEndOffsets[0] & 0x7FFF;
+            // The slot IS the vector: it begins with the sparse column id byte 5, and
+            // SparseColumnDecoder consumes that byte as its own header.
+            if (slotEnd > slotStart && slotEnd <= row.length
+                    && SparseColumnDecoder.isSparseVector(row, slotStart, slotEnd)) {
+                SparseColumnDecoder.decode(meta, Arrays.copyOfRange(row, slotStart, slotEnd), out);
+            } else if (slotEnd > slotStart && slotEnd <= row.length) {
+                LOG.warn("Table {} has sparse columns but var slot 0 is not a sparse vector", meta.fullName());
+            }
+        }
 
         int physIdx = 0;
         for (ColumnMeta col : meta.getColumnsPhysical()) {
+            if (col.isSparse()) {
+                continue;   // populated by SparseColumnDecoder from the vector slot
+            }
+            // COLUMN_SET (and other no-slot unsupported kinds) own no physical slot: no
+            // NCol entry, no fixed bytes, no VarOffsetArray entry. They must be reported
+            // as the <skip:...> placeholder WITHOUT advancing physIdx, otherwise every
+            // later column's NCol comparison shifts by one. Verified on SQL Server 2019:
+            // dbo.cs1(id, s_int SPARSE, s_vc SPARSE, cs xml COLUMN_SET) writes NCol=1.
+            if (col.hasNoRowSlot()) {
+                out.put(col.getName(), col.isSupported()
+                        ? null
+                        : "<skip:" + col.getUnsupportedReason() + ">");
+                continue;
+            }
             if (physIdx >= effectiveCols) {
                 out.put(col.getName(), null);
                 physIdx++;
@@ -147,6 +190,15 @@ public final class RowDecoder {
                 continue;
             }
             int bitPos = col.getNullBitPosition();
+            // SQL Server's trailing-NULL optimisation: a BitMapSize shorter than the
+            // column count means every column at index >= BitMapSize is NULL, even though
+            // no bit was written for it: positions >= BitMapSize are all NULL. Without
+            // this, the tail columns fall through to the fixed/var area and read garbage.
+            if (hasNullBmp && bitPos >= nullBmpLen * 8) {
+                out.put(col.getName(), null);
+                physIdx++;
+                continue;
+            }
             if (hasNullBmp && nullBmpLen > 0 && bitPos < maxNullBit && HexUtil.bitSet(nullBmp, bitPos)) {
                 out.put(col.getName(), null);
                 physIdx++;
@@ -177,6 +229,13 @@ public final class RowDecoder {
                     }
                     int rawEnd = varEndOffsets[vi];
                     int end = rawEnd & 0x7FFF;
+                    // VarOffsetArray entries are ABSOLUTE end positions within the row
+                    // buffer. Verified on SQL Server 2019: a 31-byte row whose single var
+                    // slot is the sparse vector stores 0x801F = end position 31 (== row
+                    // length) with the 0x8000 complex/overflow bit set, and the vector
+                    // starts at row offset 15.
+                    int start = (vi == 0) ? varDataStart : (varEndOffsets[vi - 1] & 0x7FFF);
+                    end = end;
                     if ((rawEnd & 0x8000) != 0 || end > row.length) {
                         LOG.warn("Complex column (row-overflow/LOB) {} in table {} - cannot inline-decode",
                                 col.getName(), meta.fullName());
@@ -184,7 +243,6 @@ public final class RowDecoder {
                         physIdx++;
                         continue;
                     }
-                    int start = (vi == 0) ? varDataStart : (varEndOffsets[vi - 1] & 0x7FFF);
                     if (end > row.length || start > end) {
                         LOG.warn("Bad var bounds [{},{}) for col {} in {}", start, end, col.getName(), meta.fullName());
                         out.put(col.getName(), null);
