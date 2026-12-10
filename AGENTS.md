@@ -83,7 +83,7 @@ Tests:
 mvn test
 ```
 
-Unit tests cover decoders, type codecs, transaction tracker, enrich operator, serializers, topic routing, Doris schema sync, snapshot bootstrap and config parsing (119 tests, all green). Runtime evidence against real SQL Server is captured under docs/ and ignored tmp/test-output/ files.
+Unit tests cover decoders, type codecs, transaction tracker, enrich operator, serializers, topic routing, Doris schema sync, snapshot bootstrap and config parsing (171 tests, all green). Runtime evidence against real SQL Server goes to `/tmp/test-output/`, which is git-ignored; `docs/` holds only the user-facing manual (`docs/guide.md`).
 
 ## Configuration and Secrets
 
@@ -124,13 +124,9 @@ Idempotent output: Sinks (especially Kafka and Doris) should receive events that
 
 ## Current Parser Findings / Repair Context
 
-Before fixing parser correctness issues, read:
-
-```text
-docs/parser-findings.md
-```
-
-That document contains the current evidence report, reproduction contexts, severity ranking, and recommended repair order. It is the main task briefing for a future parser-fix pass.
+Parser correctness issues known to remain open are listed below with their current status.
+The user-facing manual lives at `docs/guide.md`; parser internals are documented in code comments
+next to the decoder logic they describe.
 
 ### Highest priority known issues:
 
@@ -223,7 +219,7 @@ tmp/test-output/flink-sync-run-*.log
 tmp/test-output/flink-warnings-*.log
 ```
 
-`tmp/` is git-ignored; move durable human-readable summaries into `docs/` when they should be kept.
+`tmp/` is git-ignored. Keep run output there; `docs/` is reserved for the user-facing manual only.
 
 ## Coding Guidelines
 
