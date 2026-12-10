@@ -1,5 +1,7 @@
 # MsSql-Log-Analysis-Job
 
+**English** | [简体中文](README.zh-CN.md)
+
 Reads data changes from the **SQL Server transaction log** and emits CDC-style events downstream.
 
 Built on **Flink 1.20 + Java 11**: polls `sys.fn_dblog()` on a **SQL Server 2019/2022 Always On
